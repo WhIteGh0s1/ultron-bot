@@ -1,5 +1,5 @@
-"""Меню старосты /menu. По умолчанию (MENU_STYLE=photo) как у Ghostlink: баннер + растянутые кнопки под ним.
-MENU_STYLE=richbuttons встраивает кнопки в Rich HTML (но Telegram не растягивает их — только left/center/right).
+"""Меню старосты /menu как у Ghostlink: rich-карточка — баннер в <figure>, кнопки <tg-button-row> без align
+(тогда Telegram растягивает их ровно), подписи жирные. MENU_STYLE=photo — баннер + обычная клавиатура под ним.
 Режимы rich и photo оставляют отдельную клавиатуру под rich-сообщением или фото."""
 import asyncio
 import html
@@ -77,10 +77,10 @@ def rich_buttons(k: InlineKeyboardMarkup) -> str:
             else:
                 continue
             icon = RICH_ICONS.get(btn.icon_custom_emoji_id)
-            label = (icon + " " if icon else "") + esc(btn.text)
+            label = (icon + " " if icon else "") + f"<b>{esc(btn.text)}</b>"  # как в Ghostlink/Hermes: жирная подпись
             buttons.append(f"<tg-button {attrs}>{label}</tg-button>")
         for i in range(0, len(buttons), 8):
-            rows.append('<tg-button-row align="center">' + "".join(buttons[i:i + 8]) + "</tg-button-row>")
+            rows.append("<tg-button-row>" + "".join(buttons[i:i + 8]) + "</tg-button-row>")  # без align — кнопки растягиваются ровно
     return "".join(rows)
 
 
@@ -125,7 +125,7 @@ def classic(h: str) -> str:
 def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> InputRichMessage | None:
     if not RICH["ok"] or style not in ("richbuttons", "rich"):
         return None
-    content = f'<img src="tg://photo?id={key}"/>' + body
+    content = f'<figure><img src="tg://photo?id={key}"/></figure>' + body
     if style == "richbuttons":
         content += rich_buttons(k)
     # Лимиты относятся к тексту и блокам, включая строки таблиц. Для длинного экрана
@@ -138,7 +138,7 @@ def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> Input
 
 
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
-    style = os.getenv("MENU_STYLE", "photo")  # .env загружается после импорта menu
+    style = os.getenv("MENU_STYLE", "richbuttons")  # .env загружается после импорта menu
     rich = rich_card(key, body, k, style)
     if rich is not None:
         markup = {"reply_markup": k} if style == "rich" else {}
@@ -235,7 +235,7 @@ def scr_home():
             f"<td>{count('SELECT count(*) FROM reminders WHERE chat_id=? AND done=0', cid)}</td></tr></table>")
     else:
         body = f"<p>{em('info')} Добавь меня в группу и напиши там что-нибудь — тут появится чат.</p>"
-    body += f"<footer>{em('star')} Выбери раздел</footer>"
+    body = ""  # главная как у Ghostlink: только баннер и кнопки
     k = kb([b("📋 Перекличка", "m:roll"), b("👀 Кто сегодня", "m:who", "success")],
            [b("⚙️ Настройки", "m:chat"), b("⚡ Правила", "m:rules")],
            [b("😈 Характер", "m:persona", "primary"), b("📌 Заметки", "m:notes")],

@@ -383,8 +383,9 @@ def menu_card(method, key):
     rich = method.rich_message
     assert rich.skip_entity_detection and len(rich.media) == 1 and rich.media[0].id == key
     card = html.fragment_fromstring(rich.html, create_parent="div")
-    assert card[0].tag == "img" and card[0].get("src") == f"tg://photo?id={key}"
-    assert card[1].tag != "tg-button-row" and card[-1].tag == "tg-button-row"
+    img = card[0][0] if card[0].tag == "figure" else card[0]
+    assert img.tag == "img" and img.get("src") == f"tg://photo?id={key}"
+    assert card[-1].tag == "tg-button-row" and card[-1].get("align") is None, "кнопки растянуты (без align)"
     return card
 
 
@@ -392,7 +393,7 @@ async def t_menu_open():
     n = len(S.of("SendPhoto"))
     await open_menu()
     card = menu_card(S.of("SendRichMessage")[-1], "home")
-    assert len(S.of("SendPhoto")) == n and "Выбери раздел" in card.text_content()
+    assert len(S.of("SendPhoto")) == n and "Перекличка" in card.text_content()
     rows = card.findall("tg-button-row")
     keyboard = M.scr_home()[2].inline_keyboard
     assert len(rows) == len(keyboard)
@@ -455,7 +456,7 @@ async def t_menu_buttons():
     rows = html.fragment_fromstring(M.rich_buttons(k), create_parent="div")
     assert [len(row) for row in rows] == [2, 8, 1]
     btn, url = rows[0]
-    assert btn.text == url.text == label and btn.get("data") == data and btn.get("style") == "danger"
+    assert btn.text_content() == url.text_content() == label and btn.get("data") == data and btn.get("style") == "danger"
     assert url.get("type") == "url" and url.get("url") == link.url
     for invalid in ("", "я" * 33):
         try:
@@ -993,7 +994,8 @@ async def t_commands():
 
 
 async def t_menu_photo_default():
-    old = os.environ.pop("MENU_STYLE", "richbuttons")
+    old = os.environ.get("MENU_STYLE", "richbuttons")
+    os.environ["MENU_STYLE"] = "photo"
     try:
         M.ACTIVE.clear()
         await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
