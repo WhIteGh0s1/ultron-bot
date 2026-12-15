@@ -407,8 +407,12 @@ def pick_sticker(mood: str, about: str = "") -> str | None:
 CUSTOM_EMOJI: dict[str, str] = {}
 
 
+EXTRA_EMOJI: dict[str, list[str]] = {}  # эмодзи из паков, которые староста скинул в личку — для разнообразия
+
+
 async def load_custom_emoji():
-    for name in EMOJI_PACKS:
+    packs = list(dict.fromkeys([*EMOJI_PACKS, *setting(0, "emoji_packs", [])]))
+    for name in packs:
         try:
             pack = await bot.get_sticker_set(name)
         except Exception as e:
@@ -419,6 +423,8 @@ async def load_custom_emoji():
                 e = st.emoji.replace("️", "")
                 if e not in ("©", "®", "™"):
                     CUSTOM_EMOJI.setdefault(e, st.custom_emoji_id)
+                    if st.custom_emoji_id != CUSTOM_EMOJI[e]:
+                        EXTRA_EMOJI.setdefault(e, []).append(st.custom_emoji_id)
     if "♥" in CUSTOM_EMOJI:
         CUSTOM_EMOJI.setdefault("❤", CUSTOM_EMOJI["♥"])
     log.info("кастомных эмодзи: %d", len(CUSTOM_EMOJI))
@@ -438,6 +444,27 @@ def one_emoji(text: str) -> str:
     return re.sub(r"  +", " ", EMOJI_RX.sub(keep, text)).strip()
 
 
+def pick_emoji(e: str) -> str:
+    """Один и тот же эмодзи — каждый раз из случайного пака, чтобы не приедалось."""
+    return random.choice([CUSTOM_EMOJI[e], *EXTRA_EMOJI.get(e, [])])
+
+
+async def learn_emoji_packs(m: Message) -> list[str]:
+    """Староста кинул в личку премиум-эмодзи — Вега забирает их паки целиком."""
+    ids = [e.custom_emoji_id for e in (m.entities or m.caption_entities or []) if e.type == "custom_emoji" and e.custom_emoji_id]
+    if not ids:
+        return []
+    stickers = await bot.get_custom_emoji_stickers(ids[:200])
+    names = list(dict.fromkeys(st.set_name for st in stickers if st.set_name))
+    known = setting(0, "emoji_packs", [])
+    new = [n for n in names if n not in known and n not in EMOJI_PACKS]
+    if new:
+        set_setting(0, "emoji_packs", known + new)
+        dirty["v"] = True
+        await load_custom_emoji()
+    return new
+
+
 def premium_emoji(html_text: str) -> str:
     """Подменяет эмодзи на анимированные (только вне HTML-тегов и уже готовых tg-emoji)."""
     if not CUSTOM_EMOJI:
@@ -448,7 +475,7 @@ def premium_emoji(html_text: str) -> str:
     for i, part in enumerate(parts):
         if part.startswith("<"):
             continue
-        parts[i] = rx.sub(lambda mm: f'<tg-emoji emoji-id="{CUSTOM_EMOJI[mm.group(1).replace(chr(0xfe0f), "")]}">'
+        parts[i] = rx.sub(lambda mm: f'<tg-emoji emoji-id="{pick_emoji(mm.group(1).replace(chr(0xfe0f), ""))}">'
                                      f'{mm.group(1)}</tg-emoji>', part)
     return "".join(parts)
 
@@ -1692,6 +1719,13 @@ async def private(m: Message):
         return
     uid = m.from_user.id
     owner = uid in OWNER_IDS
+    if owner and any(e.type == "custom_emoji" for e in (m.entities or [])):
+        try:
+            new = await learn_emoji_packs(m)
+            await m.answer(f"забрала паки эмодзи: {', '.join(new)}. теперь ставлю и их" if new else "эти паки у меня уже есть")
+        except Exception as e:
+            await m.answer(f"пак не достала: {str(e)[:120]}")
+        return
     if m.sticker and owner:
         n = await learn_stickers(m.sticker)
         await m.answer(f"запомнила пак ({n} шт)" if n else "этот пак уже знаю")
