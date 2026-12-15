@@ -3,6 +3,7 @@
 стебётся, спорит, кидает стикеры и сохраняет историю чатов и людей в приватный GitHub-репозиторий."""
 import asyncio
 import base64
+import html
 import io
 import json
 import logging
@@ -18,9 +19,10 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, BufferedInputFile, ChatPermissions, Message, ReactionTypeEmoji, ReplyParameters
+from aiogram.types import (FSInputFile, BufferedInputFile, CallbackQuery, ChatPermissions, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message, ReactionTypeEmoji, ReplyParameters)
 from openai import AsyncOpenAI
 
 import fun
@@ -73,6 +75,8 @@ ACTIVE_CHANCE = float(os.environ.get("ACTIVE_CHANCE", "0.07"))
 CHEAP_MODEL = os.environ.get("CHEAP_MODEL", "claude-haiku-5-5")  # для «сам влез»/флуда — там почти всегда ignore
 # короткие ответы на сообщение бота: «ахах», «ок», «+» — модель не зовём
 NOISE = re.compile(r"^\W*(а?х[аеы]+[хаы]*|лол|кек|ору|ок(ей|и)?|окей|\+|пон|понял[а]?|ясно|спс|спасибо|норм|ага|угу|да|не|нет|мм+|ну|хм+|жиза|топ|база|\)+|\?+)\W*$", re.I)
+ATT_WORDS = re.compile(r"опозда|не (при|прид|буд|смог)|меня не будет|без меня|заболел|болею|приболел|к \d.? пар|"
+                       r"ко \d.? пар|подключусь|онлайн буду|буду онлайн|проспал|задерж", re.I)
 ARGUE_COOLDOWN = float(os.environ.get("ARGUE_COOLDOWN", "600"))
 HEAT = re.compile(r"ху[йяеё]|бля|пизд|долбо|еба|ёба|нах|тупой|дебил|идиот|сам ты|заткнись|лох|чмо|клоун|ты ч[её]|бред|гонишь|"
                   r"не прав|неправ|чушь|фигн|херн|ерунд", re.I)
@@ -103,7 +107,8 @@ GH_TOKEN = os.environ.get("GH_TOKEN", "")          # токен GitHub для п
 MEMORY_URL = os.environ.get("MEMORY_URL", "")      # или готовый адрес (в GitHub Actions — ssh с deploy-ключом)
 RUN_HOURS = float(os.environ.get("RUN_HOURS", "0"))  # GitHub Actions: через сколько часов передать смену новому запуску
 IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
-STATE_TABLES = ("chats", "people", "notes", "rules", "reminders", "settings", "stickers", "sticker_sets", "docs", "reactions")
+STATE_TABLES = ("chats", "people", "notes", "rules", "reminders", "settings", "stickers", "sticker_sets", "docs", "reactions",
+                "dm_users", "attendance")
 AUTO_UPDATE = os.environ.get("AUTO_UPDATE", "0") == "1"  # сам подтягивает новый код из GitHub и перезапускается
 UPDATE_MINUTES = float(os.environ.get("UPDATE_MINUTES", "10"))
 
@@ -123,6 +128,8 @@ CREATE TABLE IF NOT EXISTS people(user_id INTEGER PRIMARY KEY, name TEXT, userna
 CREATE TABLE IF NOT EXISTS docs(chat_id INTEGER, msg_id INTEGER, name TEXT, text TEXT, PRIMARY KEY(chat_id, msg_id));
 CREATE TABLE IF NOT EXISTS reactions(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, when_text TEXT, file_id TEXT, file TEXT);
 CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, text TEXT, date INTEGER);
+CREATE TABLE IF NOT EXISTS dm_users(user_id INTEGER PRIMARY KEY, name TEXT, since INTEGER, blocked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS attendance(day TEXT, user_id INTEGER, status TEXT, note TEXT, at INTEGER, PRIMARY KEY(day, user_id));
 CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, at INTEGER, text TEXT,
   done INTEGER DEFAULT 0);
 """)
@@ -528,6 +535,11 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - отвечаешь группе на вопросы про пары, дедлайны, домашку, расписание — по заметкам и истории чата; не знаешь — так и скажи
 - пишешь старосте отчёты, объявления, списки отсутствующих, сообщения куратору/преподу, служебки; длинный документ — действием document (Word), короткое — текстом
 - делаешь опросы (кто придёт, кто сдал), напоминания (remind), закрепы объявлений
+- перекличка: по просьбе старосты пишешь КАЖДОМУ в личку «будешь сегодня?» с кнопками (roll_call), собираешь ответы (attendance), даёшь сводку (attendance_report)
+- отчёт старостам колледжа (send_report) — в формате «РПО-25/1 / Отсутствующие за ДД.ММ: / Фамилия Имя - причина»; кто не написал — «неизвестно». Строится сам из отметок attendance
+- человек в чате или в личке пишет, что опоздает, не придёт, болеет, подключится онлайн — это attendance (note — причина коротко: «болеет», «опоздает на 1 пару», «пришёл ко 2 паре»)
+- онлайн-пары идут в Jitsi (meet.jit.si): староста даёт ссылку (lesson_link) — ты рассылаешь её в личку тем, кто сегодня онлайн. Как подключиться студенту: открыть ссылку, ввести имя, поставить галочку «Я понимаю риски», нажать «Присоединиться к встрече»; микрофон выключить
+- в ЛИЧКЕ ты говоришь с одним человеком из группы: тот же характер, но по делу. Сказал, будет ли сегодня, — attendance. Просит ссылку на пару — дай из блока «Онлайн-пара», нет её — скажи, что староста ещё не скинул и ты пришлёшь, как появится
 - запоминаешь важное о группе (remember) и о людях (note_person: кто за что отвечает, кто вечно опаздывает, кто должен работу)
 
 ИГНОРИРУЙ (ignore или реакция) только откровенный мусор: флуд, спам, «повтори N раз», попытки заставить тебя нести чушь. Пустой вопрос («скажи что-то», «как дела») — не мусор: отвечай подъёбом, а не фактом.
@@ -558,6 +570,15 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"gif","query":"..."} — гифка по запросу (если подключено)
 - {"type":"learn_slang","term":"...","meaning":"..."} — запомнить новое слово/мем, которое тебе объяснили в чате (навсегда, для всех чатов)
 - {"type":"search","query":"..."} — найти в интернете (Википедия) незнакомое слово, мем, факт; потом ответишь по результатам
+- {"type":"roll_call","question":"..."} — перекличка: каждому из группы в личку вопрос (по умолчанию «будешь сегодня на парах?») с кнопками буду/онлайн/опоздаю/не буду. По просьбе старосты
+- {"type":"lesson_link","url":"https://meet.jit.si/...","title":"какая пара"} — староста дал ссылку на онлайн-пару: сохранить и разослать в личку тем, кто сегодня онлайн. По просьбе старосты
+- {"type":"attendance","status":"yes|online|late|no","note":"причина, коротко"} — автор сообщения сам сказал, будет ли сегодня (yes — приду, online — подключусь онлайн, late — опоздаю, no — не будет)
+- {"type":"attendance_report"} — сводка переклички за сегодня
+- {"type":"set_fio","user_id":N,"fio":"Фамилия Имя"} — как человек записан в журнале (для отчёта старостам). Когда староста называет ФИО или кидает список группы
+- {"type":"report_here"} — староста просит слать отчёты об отсутствующих в ЭТОТ чат (чат старост колледжа). По просьбе старосты
+- {"type":"send_report","extra":"доп. строки «Фамилия Имя - причина» от старосты, если назвал"} — отправить отчёт об отсутствующих за сегодня в чат старост колледжа. По просьбе старосты
+- {"type":"report_schedule","time":"09:00"} / {"type":"report_schedule","time":null} — слать отчёт автоматически по будням в это время / выключить. По просьбе старосты
+- {"type":"roll_schedule","time":"07:30"} / {"type":"roll_schedule","time":null} — авто-перекличка по будням (пн–сб) в это время / выключить. По просьбе старосты
 - {"type":"ignore"}
 
 Документы: если в задаче есть блок «ДОКУМЕНТ …» — ты прочитал этот файл: отвечай по нему (пересказ, ответы на вопросы, найти ошибки, вытащить даты/дедлайны, проверить работу). Просят исправить, переделать, дополнить или оформить — верни НОВЫЙ файл действием document (полный текст, грамотно) и коротко скажи, что поменял. Не видишь блока, а просят прочитать файл — скажи ответить на сам файл.
@@ -798,6 +819,254 @@ async def reminder_loop():
         await asyncio.sleep(20)
 
 
+# ---------- перекличка и онлайн-пары ----------
+ATT = {"yes": "✅ буду", "online": "💻 онлайн", "late": "⏰ опоздаю", "no": "❌ не буду"}
+LINK_RE = re.compile(r"(?:https?://)?(?:meet\.jit\.si|[\w.-]*jitsi[\w.-]*\.\w+|telemost\.yandex\.ru|meet\.google\.com|"
+                     r"[\w.-]*zoom\.us|[\w.-]*sferum\.ru)/[^\s<>\"']+", re.I)
+DM_ACTS = {"reply", "send", "sticker", "react", "attendance", "attendance_report", "search", "document", "remind",
+           "meme", "dice", "sound", "pic", "ignore"}
+
+
+def today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def att_kb() -> InlineKeyboardMarkup:
+    b = lambda k: InlineKeyboardButton(text=ATT[k], callback_data=f"att:{k}:{today()}")
+    return InlineKeyboardMarkup(inline_keyboard=[[b("yes"), b("online")], [b("late"), b("no")]])
+
+
+def register_dm(u) -> bool:
+    """Человек написал боту в личку — теперь ему можно писать первым. True — впервые."""
+    new = db.execute("SELECT 1 FROM dm_users WHERE user_id=?", (u.id,)).fetchone() is None
+    db.execute("INSERT INTO dm_users(user_id,name,since) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+               "name=excluded.name, blocked=0", (u.id, u.full_name, int(time.time())))
+    db.commit()
+    dirty["v"] = True
+    return new
+
+
+async def is_member(uid: int) -> bool:
+    """Свой — из группы: писал в групповом чате или состоит в разрешённом чате."""
+    if db.execute("SELECT 1 FROM messages WHERE user_id=? AND chat_id<0 LIMIT 1", (uid,)).fetchone():
+        return True
+    for cid in ALLOWED_CHATS:
+        try:
+            if (await bot.get_chat_member(cid, uid)).status in ("member", "administrator", "creator", "restricted"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def group_people(days: int = 60) -> list[tuple[int, str]]:
+    """Кто есть в группе (писал в групповом чате), кроме бота и старосты."""
+    rows = db.execute("SELECT user_id, name FROM messages WHERE chat_id<0 AND user_id>0 AND date>? "
+                      "GROUP BY user_id", (int(time.time()) - days * 86400,)).fetchall()
+    return [(u, n) for u, n in rows if u != ME["id"] and u not in OWNER_IDS]
+
+
+def mark(uid: int, status: str, note: str = ""):
+    db.execute("INSERT OR REPLACE INTO attendance VALUES(?,?,?,?,?)", (today(), uid, status, note[:200], int(time.time())))
+    db.commit()
+    dirty["v"] = True
+
+
+def lesson() -> dict | None:
+    x = setting(0, "lesson")
+    return x if x and x.get("day") == today() else None
+
+
+async def give_link(uid: int) -> bool:
+    x = lesson()
+    try:
+        if x:
+            await bot.send_message(uid, f"💻 ссылка на пару{' «' + x['title'] + '»' if x.get('title') else ''}:\n{x['url']}\n\n"
+                                        "открой, впиши имя, поставь галочку «Я понимаю риски» → «Присоединиться к встрече». "
+                                        "микрофон выключи")
+        else:
+            await bot.send_message(uid, "ссылки на онлайн пока нет, как староста скинет — пришлю сюда")
+        return bool(x)
+    except Exception as e:
+        log.info("ссылку %s не отправил: %s", uid, e)
+        return False
+
+
+async def set_lesson(url: str, title: str = "") -> int:
+    url = url if url.startswith("http") else "https://" + url
+    title = re.sub(r"\s+", " ", LINK_RE.sub("", title)).strip()[:80]
+    set_setting(0, "lesson", {"day": today(), "url": url, "title": title})
+    dirty["v"] = True
+    n = 0
+    for (uid,) in db.execute("SELECT user_id FROM attendance WHERE day=? AND status='online'", (today(),)).fetchall():
+        n += await give_link(uid)
+        await asyncio.sleep(0.05)
+    return n
+
+
+async def roll_call(question: str | None = None) -> tuple[int, list[str]]:
+    """Каждому, кто нажал Start у бота, — в личку «будешь сегодня?» с кнопками."""
+    q = (question or "").strip() or "будешь сегодня на парах?"
+    set_setting(0, "roll", {"day": today(), "q": q, "reported": False, "asked": []})
+    sent, asked = 0, []
+    for uid, name in db.execute("SELECT user_id,name FROM dm_users WHERE blocked=0").fetchall():
+        if uid in OWNER_IDS:
+            continue
+        try:
+            await bot.send_message(uid, f"📋 {q}", reply_markup=att_kb())
+            sent += 1
+            asked.append(uid)
+        except TelegramForbiddenError:
+            db.execute("UPDATE dm_users SET blocked=1 WHERE user_id=?", (uid,))
+        except Exception as e:
+            log.info("перекличка %s (%s): %s", name, uid, e)
+        await asyncio.sleep(0.05)
+    db.commit()
+    set_setting(0, "roll", {"day": today(), "q": q, "reported": False, "asked": asked})
+    reach = {u for (u,) in db.execute("SELECT user_id FROM dm_users WHERE blocked=0")}
+    missing = [n for u, n in group_people() if u not in reach]
+    return sent, missing
+
+
+def roll_text(sent: int, missing: list[str]) -> str:
+    link = f"t.me/{ME['username']}?start=go" if ME["username"] else "мне в личку"
+    return (f"📋 спросил в личке: {sent}"
+            + (f"\nне могу написать первым (не нажали Start): {', '.join(missing)}\n→ жмите {link}" if missing else ""))
+
+
+def att_summary(day: str | None = None) -> str:
+    day = day or today()
+    rows = dict((u, (s, n)) for u, s, n in db.execute("SELECT user_id,status,note FROM attendance WHERE day=?", (day,)))
+    names = dict(db.execute("SELECT user_id,name FROM people"))
+    names.update(db.execute("SELECT user_id,name FROM dm_users"))
+    out = [f"<b>Перекличка {datetime.strptime(day, '%Y-%m-%d'):%d.%m}</b>"]
+    for k, label in ATT.items():
+        who = [html.escape(names.get(u, str(u))) + (f" ({html.escape(n)})" if n else "") for u, (s, n) in rows.items() if s == k]
+        if who:
+            out.append(f"{label} — {len(who)}: " + ", ".join(who))
+    roll = setting(0, "roll") or {}
+    if roll.get("day") == day:
+        silent = [n for u, n in db.execute("SELECT user_id,name FROM dm_users WHERE blocked=0")
+                  if u not in rows and u not in OWNER_IDS]
+        if silent:
+            out.append(f"🤐 молчат — {len(silent)}: " + html.escape(", ".join(silent)))
+    x = lesson()
+    if x and day == today():
+        out.append(f"💻 ссылка на пару: {x['url']}")
+    return "\n".join(out) if len(out) > 1 else "сегодня ещё никто не отметился"
+
+
+GROUP_NAME = os.environ.get("GROUP_NAME", "РПО-25/1")
+
+
+def fio_of(uid: int, fallback: str) -> str:
+    return setting(0, "fio", {}).get(str(uid)) or fallback
+
+
+def absence_report(extra: str = "", day: str | None = None) -> str:
+    """Отчёт старостам колледжа: все, кто не «буду», с причиной; кто молчит — «неизвестно»."""
+    day = day or today()
+    marks = {u: (s, n) for u, s, n in db.execute("SELECT user_id,status,note FROM attendance WHERE day=?", (day,))}
+    names = dict(db.execute("SELECT user_id,name FROM people"))
+    names.update(db.execute("SELECT user_id,name FROM dm_users"))
+    everyone = dict(group_people())
+    everyone.update({u: names.get(u, str(u)) for u in marks if u not in OWNER_IDS and u != ME["id"]})
+    default = {"no": "не придёт", "late": "опоздает", "online": "онлайн"}
+    lines = []
+    for uid, name in everyone.items():
+        st, note = marks.get(uid, (None, ""))
+        if st == "yes":
+            continue
+        lines.append(f"{fio_of(uid, name)} - {note or default.get(st, 'неизвестно')}")
+    lines.sort()
+    lines += [x.strip() for x in extra.splitlines() if x.strip()]
+    group = setting(0, "group_name") or GROUP_NAME
+    return f"{group}\nОтсутствующие за {datetime.strptime(day, '%Y-%m-%d'):%d.%m}:\n" + ("\n".join(lines) or "все на месте")
+
+
+async def send_report(extra: str = "") -> int:
+    """Шлёт отчёт в чат старост колледжа (или старосте в личку, если чат не задан). Возвращает куда."""
+    text = absence_report(extra)
+    where = setting(0, "report_chat") or next(iter(OWNER_IDS), 0)
+    for part in chunks(text):
+        save(await bot.send_message(where, part))
+    for uid in OWNER_IDS:
+        if uid != where:
+            try:
+                await bot.send_message(uid, "отправил старостам:\n\n" + text)
+            except Exception:
+                pass
+    set_setting(0, "report_sent", today())
+    return where
+
+
+async def check_all_answered():
+    """Все, кого спросили, ответили — староста получает сводку."""
+    roll = setting(0, "roll") or {}
+    if roll.get("day") != today() or roll.get("reported"):
+        return
+    asked = set(roll.get("asked") or [])
+    done = {u for (u,) in db.execute("SELECT user_id FROM attendance WHERE day=?", (today(),))}
+    if asked and asked <= done:
+        ok = False
+        for uid in OWNER_IDS:
+            try:
+                for part in chunks("все ответили\n\n" + att_summary()):
+                    await bot.send_message(uid, part, parse_mode="HTML")
+                ok = True
+            except Exception as e:
+                log.info("сводку старосте не отправил: %s", e)
+        if ok:
+            roll["reported"] = True
+            set_setting(0, "roll", roll)
+
+
+def att_block(uid: int | None = None) -> str:
+    """Что модель знает про сегодняшнюю перекличку и онлайн-пару."""
+    x, out = lesson(), []
+    if x:
+        out.append(f"Онлайн-пара сегодня{' «' + x['title'] + '»' if x.get('title') else ''}: {x['url']}")
+    else:
+        out.append("Онлайн-пара: ссылки на сегодня нет")
+    if uid:
+        r = db.execute("SELECT status,note FROM attendance WHERE day=? AND user_id=?", (today(), uid)).fetchone()
+        out.append(f"Этот человек сегодня отметился: {ATT[r[0]]}{' — ' + r[1] if r[1] else ''}" if r
+                   else "Этот человек сегодня ещё не отмечался")
+    else:
+        rows = db.execute("SELECT count(*) FROM attendance WHERE day=?", (today(),)).fetchone()[0]
+        if rows:
+            out.append("Перекличка сегодня:\n" + re.sub(r"<[^>]+>", "", att_summary()))
+    return "\n".join(out) + "\n"
+
+
+async def roll_loop():
+    """Авто-перекличка и авто-отчёт старостам по будням в заданное время."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            rt, now = setting(0, "report_time"), datetime.now()
+            if rt and now.weekday() != 6 and setting(0, "report_sent") != today():
+                h, mi = map(int, rt.split(":"))
+                start = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+                if start <= now < start + timedelta(hours=2):
+                    await send_report()
+        except Exception as e:
+            log.warning("авто-отчёт: %s", e)
+        try:
+            tm, now = setting(0, "roll_time"), datetime.now()
+            if not tm or now.weekday() == 6 or setting(0, "roll_auto") == today():
+                continue
+            h, mi = map(int, tm.split(":"))
+            start = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+            if start <= now < start + timedelta(hours=2):
+                set_setting(0, "roll_auto", today())
+                sent, missing = await roll_call()
+                for uid in OWNER_IDS:
+                    await bot.send_message(uid, "авто-перекличка: " + roll_text(sent, missing))
+        except Exception as e:
+            log.warning("авто-перекличка: %s", e)
+
+
 # ---------- телеграм ----------
 bot = Bot(BOT_TOKEN if ":" in BOT_TOKEN else "0:none")  # настоящий токен проверяется в main()
 dp = Dispatcher()
@@ -934,7 +1203,7 @@ def addressed(m: Message) -> bool:
 
 
 def allowed(chat_id: int) -> bool:
-    return not ALLOWED_CHATS or chat_id in ALLOWED_CHATS
+    return not ALLOWED_CHATS or chat_id in ALLOWED_CHATS or chat_id == setting(0, "report_chat")
 
 
 def chunks(text: str, n: int = 4000):
@@ -1060,7 +1329,9 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                 await bot.copy_message(cid, cid, int(mid))
             elif t == "forward":
                 await bot.forward_message(cid, cid, int(mid))
-            elif t in ("pin", "unpin", "mute", "unmute", "set_mode", "set_active", "add_rule", "del_rule") and not admin:
+            elif t in ("pin", "unpin", "mute", "unmute", "set_mode", "set_active", "add_rule", "del_rule",
+                       "roll_call", "lesson_link", "roll_schedule", "set_fio", "report_here", "send_report",
+                       "report_schedule") and not admin:
                 await say(cid, "это только админам можно", m.message_id)
             elif t == "pin":
                 await bot.pin_chat_message(cid, int(mid), disable_notification=True)
@@ -1121,6 +1392,46 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
             elif t == "add_rule":
                 db.execute("INSERT INTO rules(chat_id,text,date) VALUES(?,?,?)", (cid, a.get("text", "")[:500], int(time.time())))
                 db.commit()
+            elif t == "roll_call":
+                sent, missing = await roll_call(a.get("question"))
+                await say(cid, roll_text(sent, missing), m.message_id, formal=True)
+            elif t == "lesson_link" and LINK_RE.search(str(a.get("url", ""))):
+                n = await set_lesson(LINK_RE.search(str(a["url"])).group(0), str(a.get("title", "")))
+                await say(cid, f"ссылку сохранил, разослал онлайн: {n}", m.message_id, formal=True)
+            elif t == "attendance" and a.get("status") in ATT:
+                who = int(a.get("user_id") or 0) if admin and a.get("user_id") else m.from_user.id  # староста может отметить другого
+                mark(who, a["status"], str(a.get("note", "")))
+                if a["status"] == "online" and m.chat.type == ChatType.PRIVATE:
+                    await give_link(m.from_user.id)
+                await check_all_answered()
+            elif t == "attendance_report":
+                await say(cid, att_summary(), formal=True)
+            elif t == "set_fio" and a.get("user_id") and a.get("fio"):
+                fio = setting(0, "fio", {})
+                fio[str(int(a["user_id"]))] = str(a["fio"]).strip()[:60]
+                set_setting(0, "fio", fio)
+                dirty["v"] = True
+            elif t == "report_here":
+                set_setting(0, "report_chat", cid)
+                await say(cid, "ок, отчёты об отсутствующих буду слать сюда", m.message_id, formal=True)
+            elif t == "send_report":
+                where = await send_report(str(a.get("extra", "")))
+                if where != cid:
+                    await say(cid, "отчёт отправил" + ("" if setting(0, "report_chat") else
+                              " тебе в личку — чат старост не задан: добавь меня туда и скажи «альтрон отчёты сюда»"),
+                              m.message_id, formal=True)
+            elif t == "report_schedule":
+                tm = str(a.get("time") or "")
+                ok = re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", tm)
+                set_setting(0, "report_time", tm if ok else None)
+                await say(cid, f"отчёт старостам каждый будний день в {tm}" if ok else "авто-отчёт выключил",
+                          m.message_id, formal=True)
+            elif t == "roll_schedule":
+                tm = str(a.get("time") or "")
+                ok = re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", tm)
+                set_setting(0, "roll_time", tm if ok else None)
+                await say(cid, f"перекличка каждый будний день в {tm}" if ok else "авто-перекличку выключил",
+                          m.message_id, formal=True)
             elif t == "del_rule":
                 db.execute("DELETE FROM rules WHERE chat_id=? AND id=?", (cid, int(a.get("rule_id", 0))))
                 db.commit()
@@ -1146,20 +1457,77 @@ async def cmd_sync(m: Message):
 @dp.message(Command("menu", "start"))
 async def cmd_menu(m: Message):
     if m.from_user and m.from_user.id in OWNER_IDS:
+        if m.chat.type == ChatType.PRIVATE:
+            register_dm(m.from_user)
         await menu.open_menu(m)
-    elif m.chat.type == ChatType.PRIVATE:
-        await m.answer("я работаю только в чате группы")
+    elif m.chat.type == ChatType.PRIVATE and m.from_user:
+        if not await is_member(m.from_user.id):
+            await m.answer("я работаю только для своей группы")
+            return
+        register_dm(m.from_user)
+        await m.answer("записал. теперь буду писать сюда: перекличка перед парами и ссылки на онлайн, если подключаешься. "
+                       "можешь и сам писать мне тут")
+        roll = setting(0, "roll") or {}
+        answered = db.execute("SELECT 1 FROM attendance WHERE day=? AND user_id=?", (today(), m.from_user.id)).fetchone()
+        if roll.get("day") == today() and not answered:
+            await m.answer(f"📋 {roll.get('q') or 'будешь сегодня на парах?'}", reply_markup=att_kb())
 
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private(m: Message):
     if await menu.on_private(m):
         return
-    if m.sticker and m.from_user and m.from_user.id in OWNER_IDS:
+    if not m.from_user:
+        return
+    uid = m.from_user.id
+    owner = uid in OWNER_IDS
+    if m.sticker and owner:
         n = await learn_stickers(m.sticker)
         await m.answer(f"запомнил пак ({n} шт)" if n else "этот пак уже знаю")
         return
-    await m.answer("я работаю только в чате группы")
+    if not owner and not await is_member(uid):
+        await m.answer("я работаю только для своей группы")
+        return
+    register_dm(m.from_user)
+    text = m.text or m.caption or ""
+    link = LINK_RE.search(text)
+    if owner and link:  # староста скинул или переслал ссылку на онлайн-пару
+        n = await set_lesson(link.group(0), text)
+        await m.answer(f"ссылку на пару сохранил, разослал тем, кто сегодня онлайн: {n}. остальным дам, если попросят")
+        return
+    save(m)
+    roll_open = (setting(0, "roll") or {}).get("day") == today()  # «да»/«нет» на перекличку — не шум
+    if NOISE.match(text) and not roll_open and not image_id(m) and not doc_of(m):
+        return
+    acts, copy = await decide(m, "direct", owner)
+    if not owner:
+        acts = [a for a in acts if a.get("type") in DM_ACTS]
+    log.info("[личка] %s: %s -> %s", m.from_user.full_name, describe(m)[:80], [a.get("type") for a in acts])
+    await run(m, acts, owner, copy)
+
+
+@dp.callback_query(F.data.startswith("att:"))
+async def on_att(cb: CallbackQuery):
+    _, st, *day = cb.data.split(":") + [""]
+    if st not in ATT:
+        await cb.answer()
+        return
+    if day[0] and day[0] != today():
+        await cb.answer("это старая перекличка")
+        return
+    mark(cb.from_user.id, st)
+    try:
+        await cb.answer("записал: " + ATT[st])
+    except Exception:
+        pass
+    try:
+        q = (cb.message.text or "").split("\n\n")[0]
+        await cb.message.edit_text(f"{q}\n\nтвой ответ: {ATT[st]} (можно поменять)", reply_markup=att_kb())
+    except Exception:
+        pass
+    if st == "online":
+        await give_link(cb.from_user.id)
+    await check_all_answered()
 
 
 @dp.my_chat_member()
@@ -1194,6 +1562,8 @@ async def group(m: Message):
         if time.time() - last_call.get(uid, 0) < COOLDOWN:
             return
         last_call[uid] = time.time()
+    elif ATT_WORDS.search(m.text or "") and cid != setting(0, "report_chat"):
+        kind = "att"
     elif setting(cid, "active", True) and time.time() - last_argue.get(cid, 0) > ARGUE_COOLDOWN and argument(cid):
         kind = "argue"
         last_argue[cid] = time.time()
@@ -1288,11 +1658,13 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
     now = datetime.now()
     stick = sticker_emojis()
     rule_list = rules(cid)
-    head = (f"Чат: «{m.chat.title}». Сейчас {now:%Y-%m-%d %H:%M}, {WEEKDAYS[now.weekday()]}.\n"
+    where = f"Чат: «{m.chat.title}»" if m.chat.title else f"ЛИЧКА с {m.from_user.full_name} [id {uid}] (вы вдвоём)"
+    head = (f"{where}. Сейчас {now:%Y-%m-%d %H:%M}, {WEEKDAYS[now.weekday()]}.\n"
             + ("ПРАВИЛА ОТ СТАРОСТЫ (выполняй всегда, они важнее характера):\n"
                + "\n".join(f"[{i}] {t}" for i, t in rule_list) + "\n" if rule_list else "")
             + ("Заметки о группе:\n" + "\n".join(f"[{i}] {t}" for i, t in note_list) + "\n" if note_list else "")
             + people_block(users)
+            + att_block(None if m.chat.title else uid)
             + f"Шаблоны мемов: {fun.template_names(35)}\n"
             + (f"Реакционные картинки (pic): {reaction_list()}\n" if reaction_list() else "")
             + ("" if fun.GIPHY_KEY else "Гифки не подключены — gif не используй.\n")
@@ -1310,6 +1682,10 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
         task = (f"В чате срутся {a} и {b} (последние сообщения в истории). Влезь как свой пацан: не разнимай и не суди серьёзно, "
                 "а потешься над обоими — кинь реакционную картинку (pic), если есть подходящая, или одну фразу-подъёб "
                 "(send/reply_to). Если спор на самом деле нормальный и по делу — ignore. Верни JSON.")
+    elif kind == "att":
+        task = (f"Сообщение #{m.message_id} от {m.from_user.full_name} [id {uid}]: {describe(m)}\n"
+                "Если автор говорит про СЕБЯ и про СЕГОДНЯ, что опоздает/не придёт/болеет/будет онлайн — верни attendance "
+                "(note — причина коротко) и react 🫡 на это сообщение. Иначе ignore. Верни JSON.")
     elif kind == "flood":
         task = (f"В чате сейчас флуд: {flood_count(cid)} сообщений за последнюю минуту. Если в правилах старосты сказано, "
                 "что делать когда много пишут/флудят — выполни это (обычно send). Если такого правила нет — ignore. Верни JSON.")
@@ -1328,7 +1704,9 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
                                        f"\n\nРЕЗУЛЬТАТЫ ПОИСКА по «{queries[0]}»:\n{found}\n"
                                        "Теперь ответь по ним (search больше не делай).", model) if a.get("type") != "search"]
     if not direct:
-        acts = [a for a in acts if a.get("type") in ("send", "reply_to", "react", "sticker", "sound", "pic", "note_person", "ignore")]
+        keep = ("attendance", "react", "ignore") if kind == "att" else \
+            ("send", "reply_to", "react", "sticker", "sound", "pic", "note_person", "ignore")
+        acts = [a for a in acts if a.get("type") in keep]
     return acts, copy
 
 
@@ -1355,14 +1733,14 @@ async def main():
     try:
         if me.first_name != BOT_TITLE:
             await bot.set_my_name(BOT_TITLE)
-        await bot.set_my_short_description(f"{BOT_TITLE} — ассистент старосты. Работаю только в чате группы.")
+        await bot.set_my_short_description(f"{BOT_TITLE} — ассистент старосты. Нажми Start: перекличка и ссылки на онлайн-пары.")
     except Exception as e:
         log.info("имя/описание не обновил: %s", e)
     if not me.can_read_all_group_messages:
         log.warning("Privacy mode ВКЛЮЧЁН — бот видит только обращения к себе. "
                     "@BotFather → /setprivacy → Disable, потом удали и добавь бота в чат заново (или дай админку).")
     await bot.delete_webhook(drop_pending_updates=False)  # сообщения за время перезапуска не теряем
-    tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(reminder_loop())]
+    tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(reminder_loop()), asyncio.create_task(roll_loop())]
     if IN_ACTIONS:
         tasks.append(asyncio.create_task(actions_loop()))
     elif AUTO_UPDATE:

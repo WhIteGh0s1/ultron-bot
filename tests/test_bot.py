@@ -145,7 +145,7 @@ def cb(data, user=OWNER):
 # ---------------- тесты ----------------
 async def t_private_stranger():
     await feed(message=msg("привет", user=1, chat=1))
-    assert "только в чате" in S.of("SendMessage")[-1].text
+    assert "только для своей группы" in S.of("SendMessage")[-1].text
 
 
 async def t_silent_save():
@@ -435,6 +435,73 @@ async def t_memory_roundtrip():
             assert a and fresh.execute(f"SELECT count(*) FROM {t}").fetchone()[0] == a, t
     finally:
         B.db = old
+
+
+async def t_roll_call():
+    # двое из группы: Петя нажал Start, Вася — нет
+    await feed(message=msg("всем ку", user=21, name="Петя"))
+    await feed(message=msg("ку", user=22, name="Вася"))
+    await feed(message=msg("/start", user=21, name="Петя", chat=21))
+    assert "записал" in S.of("SendMessage")[-1].text
+    SCRIPT.append([{"type": "roll_call"}])
+    await feed(message=msg("альтрон спроси всех будут ли сегодня", user=OWNER, name="Староста"))
+    asks = [c for c in S.of("SendMessage") if c.chat_id == 21 and c.reply_markup]
+    assert asks and "будешь сегодня" in asks[-1].text
+    report = S.of("SendMessage")[-1].text
+    assert "спросил в личке: 1" in report and "Вася" in report and "start=go" in report, report
+    # не староста перекличку не запустит
+    SCRIPT.append([{"type": "roll_call"}])
+    await feed(message=msg("альтрон спроси всех", user=22, name="Вася"))
+    assert "только админам" in S.of("SendMessage")[-1].text
+
+
+async def t_online_link():
+    # Петя жмёт «онлайн» — ссылки ещё нет
+    await feed(callback_query={**cb(f"att:online:{B.today()}", user=21), "message": {"message_id": 1, "date": int(time.time()),
+               "chat": {"id": 21, "type": "private"}, "text": "📋 будешь сегодня на парах?"}})
+    assert B.db.execute("SELECT status FROM attendance WHERE user_id=21").fetchone()[0] == "online"
+    assert "пока нет" in [c for c in S.of("SendMessage") if c.chat_id == 21][-1].text
+    # староста пересылает ссылку в личку — Петя её получает
+    await feed(message=msg("Базы данных https://meet.jit.si/IsP21-bd", user=OWNER, name="Староста", chat=OWNER))
+    got = [c for c in S.of("SendMessage") if c.chat_id == 21][-1].text
+    assert "https://meet.jit.si/IsP21-bd" in got and "Базы данных" in got, got
+    assert "разослал" in [c for c in S.of("SendMessage") if c.chat_id == OWNER][-1].text
+    # все ответили — старосте сводка
+    assert any("все ответили" in (c.text or "") for c in S.of("SendMessage") if c.chat_id == OWNER)
+
+
+async def t_dm_chat():
+    # своему в личке отвечает модель, ей видна ссылка; админ-действия отрезаны
+    SCRIPT.append([{"type": "attendance", "status": "late", "note": "проспал"}, {"type": "reply", "text": "ок"},
+                   {"type": "pin", "message_id": 1}])
+    await feed(message=msg("я опоздаю минут на 20", user=21, name="Петя", chat=21))
+    assert "ЛИЧКА" in PROMPTS[-1] and "meet.jit.si/IsP21-bd" in PROMPTS[-1]
+    assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=21").fetchone() == ("late", "проспал")
+    assert not S.of("PinChatMessage") or S.of("PinChatMessage")[-1].chat_id != 21
+    SCRIPT.append([{"type": "attendance_report"}])
+    await feed(message=msg("альтрон кто сегодня будет", user=OWNER, name="Староста"))
+    rep = S.of("SendMessage")[-1].text
+    assert "опоздаю" in rep and "Петя" in rep, rep
+
+
+async def t_absence_report():
+    # Вася в чате без обращения: «я сегодня не приду, болею» — тихо отмечается
+    SCRIPT.append([{"type": "attendance", "status": "no", "note": "болеет"}, {"type": "react", "emoji": "🫡"}])
+    await feed(message=msg("я сегодня не приду болею", user=22, name="Вася"))
+    assert MODELS[-1] == B.CHEAP_MODEL
+    assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=22").fetchone() == ("no", "болеет")
+    SCRIPT.append([{"type": "set_fio", "user_id": 22, "fio": "Коновалов Андрей"}])
+    await feed(message=msg("альтрон вася это Коновалов Андрей", user=OWNER, name="Староста"))
+    # староста в чате старост: «отчёты сюда», потом «отправь отчёт»
+    SCRIPT.append([{"type": "report_here"}])
+    await feed(message=msg("альтрон отчёты сюда", user=OWNER, name="Староста", chat=-777))
+    assert B.setting(0, "report_chat") == -777 and B.allowed(-777)
+    SCRIPT.append([{"type": "send_report"}])
+    await feed(message=msg("альтрон отправь отчёт старостам", user=OWNER, name="Староста"))
+    rep = [c for c in S.of("SendMessage") if c.chat_id == -777][-1].text
+    assert rep.startswith("РПО-25/1\nОтсутствующие за ") and "Коновалов Андрей - болеет" in rep, rep
+    assert "Петя - опоздает" not in rep and "Петя - проспал" in rep, rep  # причина из лички
+    assert "Дима - неизвестно" in rep, rep   # молчал
 
 
 async def main():

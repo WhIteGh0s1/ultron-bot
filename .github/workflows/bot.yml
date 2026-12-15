@@ -56,3 +56,4 @@ jobs:
           SYNC_MINUTES: "5"
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
+          TZ: Europe/Moscow   # время пар и напоминаний — московское, не UTC
