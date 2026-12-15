@@ -1679,11 +1679,7 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                 await say(cid, f"перекличка каждый будний день в {tm}" if ok else "авто-перекличку выключила",
                           m.message_id, formal=True)
             elif t == "tag_all":
-                people = [(u, n) for u, n in group_people() if u != m.from_user.id]
-                tags = [f'<a href="tg://user?id={u}">{html.escape(n.split()[0] if n else "?")}</a>' for u, n in people]
-                head = html.escape(str(a.get("text") or "внимание всем"))
-                for i in range(0, len(tags), 25):  # не больше 25 упоминаний в сообщении
-                    await say(cid, (head + "\n" if i == 0 else "") + " ".join(tags[i:i + 25]), formal=True)
+                await tag_all(cid, str(a.get("text") or ""), m.from_user.id)
             elif t == "quiet":
                 if a.get("off"):
                     set_setting(0, "quiet", {"off": True})
@@ -1743,6 +1739,90 @@ async def cmd_menu(m: Message):
         answered = db.execute("SELECT 1 FROM attendance WHERE day=? AND user_id=?", (today(), m.from_user.id)).fetchone()
         if roll.get("day") == today() and not answered:
             await m.answer(f"📋 {roll.get('q') or 'будешь сегодня на парах?'}", reply_markup=att_kb())
+
+
+async def tag_all(cid: int, text: str, skip: int = 0):
+    """Отметить всю группу: у кого нет ника — по имени ссылкой tg://user, уведомление всё равно придёт."""
+    people = [(u, n) for u, n in group_people() if u != skip]
+    tags = [f'<a href="tg://user?id={u}">{html.escape(n.split()[0] if n else "?")}</a>' for u, n in people]
+    head = html.escape(text or "внимание всем")
+    for i in range(0, len(tags), 25):  # не больше 25 упоминаний в сообщении
+        await say(cid, (head + "\n" if i == 0 else "") + " ".join(tags[i:i + 25]), formal=True)
+
+
+# ---------- быстрые команды (подсказки по «/») ----------
+OWNER_COMMANDS = [("menu", "меню Веги"), ("roll", "перекличка: спросить всех в личке"), ("who", "кто сегодня будет"),
+                  ("report", "отчёт старостам колледжа"), ("tagall", "отметить всех: /tagall текст"),
+                  ("link", "ссылка на онлайн-пару"), ("quiet", "тишина: вкл/выкл"), ("sync", "сохранить память в GitHub")]
+PUBLIC_COMMANDS = [("start", "подключиться к Веге"), ("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
+GROUP_COMMANDS = [("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
+
+
+async def set_commands():
+    from aiogram.types import (BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+                               BotCommandScopeChat, BotCommandScopeChatMember)
+    cmds = lambda xs: [BotCommand(command=c, description=d) for c, d in xs]
+    await bot.set_my_commands(cmds(PUBLIC_COMMANDS), scope=BotCommandScopeAllPrivateChats())
+    await bot.set_my_commands(cmds(GROUP_COMMANDS), scope=BotCommandScopeAllGroupChats())
+    for o in OWNER_IDS:
+        await bot.set_my_commands(cmds(OWNER_COMMANDS), scope=BotCommandScopeChat(chat_id=o))
+        home = home_chat()
+        if home:
+            try:
+                await bot.set_my_commands(cmds(OWNER_COMMANDS), scope=BotCommandScopeChatMember(chat_id=home, user_id=o))
+            except Exception as e:
+                log.info("команды старосты в группе: %s", e)
+
+
+def owner_cmd(m: Message) -> bool:
+    return bool(m.from_user and m.from_user.id in OWNER_IDS)
+
+
+@dp.message(Command("roll"))
+async def cmd_roll(m: Message):
+    if owner_cmd(m):
+        sent, missing = await roll_call()
+        await m.reply(roll_text(sent, missing))
+
+
+@dp.message(Command("who"))
+async def cmd_who(m: Message):
+    await m.reply(att_summary(), parse_mode="HTML")
+
+
+@dp.message(Command("report"))
+async def cmd_report(m: Message):
+    if owner_cmd(m):
+        where = await send_report()
+        await m.reply("отчёт отправила" + ("" if setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
+
+
+@dp.message(Command("tagall"))
+async def cmd_tagall(m: Message):
+    if owner_cmd(m) and m.chat.type != ChatType.PRIVATE:
+        text = (m.text or "").split(maxsplit=1)
+        await tag_all(m.chat.id, text[1] if len(text) > 1 else "", m.from_user.id)
+
+
+@dp.message(Command("link"))
+async def cmd_link(m: Message):
+    x = lesson()
+    if x:
+        await m.reply(f"💻 {x['url']}\n{how_to(x['url'])}")
+    else:
+        await m.reply("ссылки на онлайн сегодня пока нет")
+
+
+@dp.message(Command("quiet"))
+async def cmd_quiet(m: Message):
+    if owner_cmd(m):
+        q = setting(0, "quiet", {"night": "23:00-07:00", "weekends": True}) or {}
+        if q.get("off"):
+            set_setting(0, "quiet", {"night": "23:00-07:00", "weekends": True})
+            await m.reply("тишина включена: ночью 23–07 и в выходные сама не пишу")
+        else:
+            set_setting(0, "quiet", {"off": True})
+            await m.reply("тишину выключила")
 
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
@@ -2214,6 +2294,7 @@ async def main():
     log.info("запущен @%s, чаты: %s, модель: %s, GitHub-память: %s", me.username, ALLOWED_CHATS or "любые",
              LLM_MODEL, "да" if (MEM / ".git").exists() else "нет (папки memory нет)")
     try:
+        await set_commands()
         if me.first_name != BOT_TITLE:
             await bot.set_my_name(BOT_TITLE)
         await bot.set_my_short_description(f"{BOT_TITLE} — умный ассистент от Ghostlink")

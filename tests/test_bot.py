@@ -874,6 +874,20 @@ async def t_hello_once():
     B.set_setting(0, "home_chat", None)
 
 
+async def t_commands():
+    await B.set_commands()
+    names = [c.command for x in S.of("SetMyCommands") for c in x.commands]
+    assert "roll" in names and "link" in names
+    n = len(PROMPTS)
+    await feed(message=msg("/who", user=12, name="Катя"))
+    assert len(PROMPTS) == n, "команды без модели"
+    await feed(message=msg("/roll", user=12, name="Катя"))   # не староста — ничего
+    await feed(message=msg("/roll", user=OWNER, name="Староста"))
+    assert "спросила в личке" in S.of("SendMessage")[-1].text
+    await feed(message=msg("/tagall пары отменили", user=OWNER, name="Староста"))
+    assert "пары отменили" in S.of("SendMessage")[-1].text and "tg://user" in S.of("SendMessage")[-1].text
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0
