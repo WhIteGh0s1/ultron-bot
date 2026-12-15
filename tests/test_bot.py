@@ -399,7 +399,7 @@ async def t_menu_open():
     assert len(rows) == len(keyboard)
     assert rows[0][0].text_content().endswith("Перекличка") and rows[-1][-1].text_content().endswith("Сохранить в GitHub")
     for row, expected in zip(rows, keyboard):
-        assert row.get("align") == "center" and 1 <= len(row) == len(expected) <= 8
+        assert row.get("align") is None and 1 <= len(row) == len(expected) <= 8
         for btn, src in zip(row, expected):
             assert btn.tag == "tg-button" and btn.get("type") == "callback_data"
             assert btn.get("data") == src.callback_data and btn.get("style") == src.style
