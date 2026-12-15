@@ -70,7 +70,7 @@ OWNER_IDS = ids(os.environ.get("OWNER_IDS"))
 BOT_NAMES = [n.strip().lower() for n in os.environ.get("BOT_NAMES", "вега,vega,веги,веге,вегу,вегой").split(",") if n.strip()]
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://tooken.club/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")  # лучший по живости/юмору на тестах, ~5–8 с (deepseek 16–87 с)
-FALLBACK_MODELS = [x.strip() for x in os.environ.get("FALLBACK_MODELS", "gpt-6.2-sol,claude-haiku-5-5").split(",") if x.strip()]
+FALLBACK_MODELS = [x.strip() for x in os.environ.get("FALLBACK_MODELS", "claude-opus-5-5,gpt-6.3-astra,claude-sonnet-5-5,claude-haiku-5-5").split(",") if x.strip()]
 LLM_API_KEY = os.environ.get("LLM_API_KEY") or user_env("TOKEN_CLUB_API_KEY")
 HISTORY = int(os.environ.get("HISTORY", "60"))
 COOLDOWN = float(os.environ.get("COOLDOWN", "1.5"))
@@ -98,7 +98,12 @@ SYNC_MINUTES = float(os.environ.get("SYNC_MINUTES", "10"))
 PERSONA = os.environ.get("PERSONA", "")
 VISION_MODEL = os.environ.get("VISION_MODEL", "gpt-6.2-sol")      # смотрит фото
 STT_MODEL = os.environ.get("STT_MODEL", "whisper-1")
-SMART_MODEL = os.environ.get("SMART_MODEL", "gpt-6.2-sol")        # отвечает, когда есть файл/фото или серьёзная задача
+SMART_MODEL = os.environ.get("SMART_MODEL", "claude-fable-5-2")   # самая умная: файлы, фото, задачи, отчёты, поиск, длинные вопросы
+# роутинг: болтовня → LLM_MODEL (Sonnet, лучший по живости), сложное → SMART_MODEL, фон (вклиниться/отметки) → CHEAP_MODEL
+HARD_WORDS = re.compile(r"отч[её]т|напиши|составь|объясни|реши|задач|помоги|переделай|исправь|проверь|почему|зачем|как (сделать|работает|устроен)|"
+                        r"сравни|разбери|посчитай|вычисли|сколько будет|код|скрипт|sql|python|питон|формул|уравнен|докум|таблиц|заявлен|"
+                        r"объяснительн|служебк|письм|переведи|перевод|анализ|план|резюм|конспект|реферат|доклад|презентац|новост|что (случилось|произошло)|"
+                        r"\d+\s*[-+*/^×÷]\s*\d+", re.I)
 EMOJI_PACKS = [x.strip() for x in os.environ.get("EMOJI_PACKS", "ProtectStatus").split(",") if x.strip()]
 SMART_WORDS = re.compile(r"отч[её]т|напиши|составь|объясни|реши|задач|помоги|переделай|исправь|проверь|расскажи|почему|как сделать", re.I)
 STICKER_MOODS = ["смех", "угар", "шок", "ахуел", "кринж", "стыд", "грусть", "плачу", "злость", "бешенство", "осуждаю",
@@ -1959,6 +1964,18 @@ def requested_url(m: Message) -> str | None:
             return links[0].rstrip(".,!?")
 
 
+def route(m: Message, q: str, media_block: str = "") -> str | None:
+    """Какой модели отдать вопрос: сложное — самой умной, болтовню — основной (None)."""
+    if media_block or m.chat.id == setting(0, "report_chat"):
+        return SMART_MODEL
+    if HARD_WORDS.search(q) or SMART_WORDS.search(q) or len(q) > 220 or q.count("?") >= 2 or LINK_RE.search(q) \
+            or re.search(r"https?://", q):
+        return SMART_MODEL
+    if m.reply_to_message and len(m.reply_to_message.text or m.reply_to_message.caption or "") > 400:
+        return SMART_MODEL  # вопрос по длинному тексту
+    return None
+
+
 async def agent(m: Message, prompt: str, model: str | None, media: dict) -> list[dict]:
     seen = set()
     url = requested_url(m)
@@ -1988,6 +2005,7 @@ async def agent(m: Message, prompt: str, model: str | None, media: dict) -> list
             else:
                 result = "Вложение недоступно."
         else:
+            model = SMART_MODEL  # разбирать найденное — работа для умной модели
             action = {"search": web_search, "news": news_search, "fetch": fetch_page}[kind]
             try:
                 result = (await action(arg))[:8000]
@@ -2078,7 +2096,8 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
                 "или реакция/стикер на эмоциональный момент) только если реально есть что сказать. Иначе ignore. Верни JSON.")
     prompt = head + task + media_block + style
     if direct:
-        model = SMART_MODEL if media_block or SMART_WORDS.search(q) else None
+        model = route(m, q, media_block)
+        log.info("роутинг: %s", model or LLM_MODEL)
         acts = await agent(m, prompt, model, media)
     else:
         acts = await think(prompt, None if kind == "argue" else CHEAP_MODEL)

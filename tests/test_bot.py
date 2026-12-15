@@ -849,6 +849,18 @@ async def t_tag_all():
     assert "только админам" in S.of("SendMessage")[-1].text
 
 
+async def t_routing():
+    SCRIPT.append([{"type": "reply", "text": "норм"}])
+    await feed(message=msg("вега как настроение", user=61, name="Лёша"))
+    assert MODELS[-1] is None, "болтовня — основная модель"
+    SCRIPT.append([{"type": "reply", "text": "держи"}])
+    await feed(message=msg("вега составь объяснительную что я опоздал из-за автобуса", user=61, name="Лёша"))
+    assert MODELS[-1] == B.SMART_MODEL == "claude-fable-5-2"
+    SCRIPT.append([{"type": "reply", "text": "42"}])
+    await feed(message=msg("вега сколько будет 17*23", user=61, name="Лёша"))
+    assert MODELS[-1] == B.SMART_MODEL
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0
