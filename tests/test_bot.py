@@ -861,6 +861,19 @@ async def t_routing():
     assert MODELS[-1] == B.SMART_MODEL
 
 
+async def t_hello_once():
+    B.HELLO_PAUSE = 0
+    B.set_setting(0, "home_chat", GROUP)
+    await asyncio.wait_for(B.hello_once(), 10)
+    hello = [c for c in S.of("SendMessage") if c.chat_id == GROUP][-1].text
+    assert "меня зовут Вега" in hello and "start=go" in hello
+    assert S.of("SetChatTitle")[-1].title == "Collisium"
+    n = len(S.of("SendMessage"))
+    await asyncio.wait_for(B.hello_once(), 5)   # второй раз не здоровается
+    assert len(S.of("SendMessage")) == n
+    B.set_setting(0, "home_chat", None)
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0

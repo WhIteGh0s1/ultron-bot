@@ -1202,6 +1202,37 @@ def quiet_now() -> bool:
     return (a <= t or t < b) if a > b else (a <= t < b)
 
 
+NEW_TITLE = os.environ.get("GROUP_TITLE", "Collisium")
+HELLO_PAUSE = 5  # пауза между приветствием и переименованием
+
+
+async def hello_once():
+    """Первый запуск Веги: здоровается в группе (не ночью и не в выходные), потом переименовывает группу."""
+    while not setting(0, "hello_v2"):
+        home = home_chat()
+        if home and not quiet_now():
+            link = f"t.me/{ME['username']}?start=go" if ME["username"] else "мне в личку"
+            await say(home, "Всем привет, меня зовут Вега, я помощница старосты группы 👋\n\n"
+                            "Альтрона больше нет — я его новая версия: умнее, сама ищу в интернете, понимаю голосовые, "
+                            "фото и файлы, делаю документы и напоминания. Обращайтесь «вега …».\n\n"
+                            f"Нажмите Start у меня в личке — {link}: там перекличка перед парами и ссылки на онлайн-уроки.",
+                      formal=True)
+            set_setting(0, "hello_v2", today())
+            dirty["v"] = True
+            try:
+                await asyncio.sleep(HELLO_PAUSE)
+                await bot.set_chat_title(home, NEW_TITLE)
+            except Exception as e:  # нет прав менять название — скажем старосте
+                for o in OWNER_IDS:
+                    try:
+                        await bot.send_message(o, f"поздоровалась, но переименовать группу в «{NEW_TITLE}» не смогла: {str(e)[:120]}. "
+                                                  "дай мне право «изменять профиль группы»")
+                    except Exception:
+                        pass
+            return
+        await asyncio.sleep(60)
+
+
 async def roll_loop():
     """Авто-перекличка и авто-отчёт старостам по будням в заданное время."""
     while True:
@@ -2190,7 +2221,8 @@ async def main():
                     "@BotFather → /setprivacy → Disable, потом удали и добавь бота в чат заново (или дай админку).")
     await bot.delete_webhook(drop_pending_updates=False)  # сообщения за время перезапуска не теряем
     # аватарку староста ставит сам в BotFather — бот её не трогает (set_avatar оставлен на будущее)
-    tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(reminder_loop()), asyncio.create_task(roll_loop())]
+    tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(reminder_loop()), asyncio.create_task(roll_loop()),
+             asyncio.create_task(hello_once())]
     if (t := lessons.start()):
         tasks.append(t)
     if IN_ACTIONS:
