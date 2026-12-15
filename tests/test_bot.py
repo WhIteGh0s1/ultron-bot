@@ -370,23 +370,22 @@ async def t_argument_trigger():
 
 async def t_menu_open():
     await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
-    r = S.of("SendRichMessage")[-1]
+    r = S.of("SendPhoto")[-1]
     texts = [x.text for row in r.reply_markup.inline_keyboard for x in row]
-    assert r.chat_id == OWNER and r.rich_message.html.startswith('<img src="tg://photo?id=home"/>'), r.rich_message.html[:80]
-    assert r.rich_message.media[0].id == "home" and "<footer>" in r.rich_message.html
-    assert texts[0] == "⚙️ Настройки" and texts[-1] == "☁️ Сохранить в GitHub", texts
+    assert r.chat_id == OWNER and r.caption is None, "главная — только баннер, как у Ghostlink"
+    assert texts[0] == "Перекличка" and texts[-1] == "Сохранить в GitHub", texts
+    assert all(t[0].isalnum() for t in texts), "без эмодзи в тексте кнопок"
+    assert r.reply_markup.inline_keyboard[0][0].icon_custom_emoji_id
 
 
 async def t_menu_navigation():
-    for data, key in (("m:chat", "chat"), ("m:act", "chat"), ("m:ch:0.35", "chat"), ("m:mode", "chat"), ("m:rules", "rules"),
-                      ("m:notes", "notes"), ("m:rem", "rem"), ("m:persona", "persona"), ("m:people", "people"),
-                      ("m:person:11", "people"), ("m:stats", "stats"), ("m:home", "home")):
-        n = len(S.of("EditMessageText"))
+    for data in ("m:chat", "m:act", "m:ch:0.35", "m:mode", "m:rules", "m:notes", "m:rem", "m:persona", "m:people",
+                 "m:person:11", "m:stats", "m:home"):
+        n = len(S.of("EditMessageMedia"))
         await feed(callback_query=cb(data))
-        assert len(S.of("EditMessageText")) == n + 1, data
-        rich = S.of("EditMessageText")[-1].rich_message
-        assert rich.html.startswith(f'<img src="tg://photo?id={key}"/>') and rich.media[0].id == key, (data, rich.html[:60])
-        assert len(rich.html) < 32768
+        assert len(S.of("EditMessageMedia")) == n + 1, data
+        cap = S.of("EditMessageMedia")[-1].media.caption
+        assert (cap is None) == (data == "m:home"), (data, cap)
     assert B.chance(GROUP) == 0.35 and B.setting(GROUP, "active") is False
 
 

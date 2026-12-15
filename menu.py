@@ -1,6 +1,6 @@
-"""Rich-меню старосты: rich-сообщение (Bot API 10.2+) — баннер раздела картинкой сверху, ниже rich-блоки
-(премиум-эмодзи, таблицы, details, footer), под сообщением цветные кнопки с эмодзи в тексте, как у Ghostlink.
-Если клиент/сервер не умеет rich — то же самое фото + подпись. Открывается /menu в личке бота."""
+"""Меню старосты как у Ghostlink: баннер раздела фото (на главной — без подписи), под ним сетка цветных кнопок
+(по две в ряд и во всю ширину, зелёные/синие/серые), эмодзи в тексте кнопок. В разделах — подпись к фото.
+MENU_STYLE=rich — старый вариант rich-сообщением (Bot API 10.2+). Открывается /menu в личке бота."""
 import asyncio
 import html
 import json
@@ -20,7 +20,9 @@ router = Router()
 C = None  # модуль бота, задаётся в register()
 PENDING: dict[int, tuple[str, int]] = {}  # user_id -> (что ждём, id)
 BANNERS = Path(__file__).resolve().parent / "assets" / "banners"
-RICH = {"ok": True}  # сервер не знает rich — дальше фото+подпись
+import os
+# как у Ghostlink: баннер-фото + сетка цветных кнопок (MENU_STYLE=rich — старое rich-меню с таблицами)
+RICH = {"ok": os.environ.get("MENU_STYLE", "photo") == "rich"}
 esc = html.escape
 
 # премиум-эмодзи ProtectStatus (как в Ghostlink) — в тексте rich-сообщения рендерятся
@@ -40,8 +42,15 @@ def em(name: str) -> str:
     return f'<tg-emoji emoji-id="{i}">{fb}</tg-emoji>'
 
 
+ICON = {"roll": "check", "who": "profile", "chat": "device", "rules": "warning", "report": "rocket", "persona": "sparkle",
+        "notes": "info", "rem": "clock", "people": "profile", "stats": "stats", "sync": "shield", "pick": "device"}
+
+
 def b(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text, callback_data=data, style=style)
+    """Кнопка как у Ghostlink: чистый текст без эмодзи, иконка — премиум-эмодзи ProtectStatus (если боту доступно)."""
+    text = re.sub(r"^[^\w«(+\-]+\s*", "", text) or text
+    icon = ICON.get(data.split(":")[1] if ":" in data else "")
+    return InlineKeyboardButton(text=text, callback_data=data, style=style, icon_custom_emoji_id=E[icon][0] if icon else None)
 
 
 def kb(*rows) -> InlineKeyboardMarkup:
@@ -115,8 +124,8 @@ async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, messa
                 RICH["ok"] = False
             else:
                 raise
-    # запасной вариант: фото + подпись
-    cap = classic(body) or None
+    # как у Ghostlink: фото + подпись (на главной — только баннер, без текста)
+    cap = None if key == "home" else (classic(body) or None)
     if message_id:
         try:
             await C.bot.edit_message_media(chat_id=chat_id, message_id=message_id, reply_markup=k,
@@ -177,8 +186,10 @@ def scr_home():
     else:
         body = f"<p>{em('info')} Добавь меня в группу и напиши там что-нибудь — тут появится чат.</p>"
     body += f"<footer>{em('star')} Выбери раздел</footer>"
-    k = kb([b("⚙️ Настройки", "m:chat"), b("😈 Характер", "m:persona", "primary")],
-           [b("⚡ Правила", "m:rules"), b("📌 Заметки", "m:notes")],
+    k = kb([b("📋 Перекличка", "m:roll"), b("👀 Кто сегодня", "m:who", "success")],
+           [b("⚙️ Настройки", "m:chat"), b("⚡ Правила", "m:rules")],
+           [b("📨 Отчёт старостам", "m:report", "primary"), b("😈 Характер", "m:persona")],
+           [b("📌 Заметки", "m:notes")],
            [b("⏰ Напоминания", "m:rem"), b("👥 Люди", "m:people")],
            [b(f"💬 Чат: {title(cid)[:24]}", "m:pick")] if len(chats()) > 1 else None,
            [b("📊 Статистика", "m:stats")],
@@ -386,7 +397,7 @@ async def on_cb(cb: CallbackQuery):
         db.execute(f"DELETE FROM {table} WHERE chat_id=? AND id=?", (cid, int(args[0])))
         db.commit()
         C.dirty["v"] = True
-        scr, toast = scr_list(cid, table), "удалил"
+        scr, toast = scr_list(cid, table), "удалила"
     elif act in ("addrules", "addnotes", "setpersona", "addfact"):
         what = {"addrules": "rules", "addnotes": "notes", "setpersona": "persona", "addfact": "fact"}[act]
         PENDING[cb.from_user.id] = (what, int(args[0]) if act == "addfact" else cid or 0)
@@ -398,12 +409,12 @@ async def on_cb(cb: CallbackQuery):
     elif act == "delrem":
         db.execute("DELETE FROM reminders WHERE chat_id=? AND id=?", (cid, int(args[0])))
         db.commit()
-        scr, toast = scr_rem(cid), "удалил"
+        scr, toast = scr_rem(cid), "удалила"
     elif act == "persona":
         scr = scr_persona()
     elif act == "resetpersona":
         C.set_setting(0, "persona", "")
-        scr, toast = scr_persona(), "сбросил"
+        scr, toast = scr_persona(), "сбросила"
     elif act == "people":
         scr = scr_people(int(args[0]) if args else 0)
     elif act == "person":
@@ -418,9 +429,23 @@ async def on_cb(cb: CallbackQuery):
             db.execute("UPDATE people SET facts=? WHERE user_id=?", (json.dumps(facts, ensure_ascii=False), uid))
             db.commit()
             C.dirty["v"] = True
-        scr, toast = scr_person(uid), "удалил"
+        scr, toast = scr_person(uid), "удалила"
     elif act == "stats":
         scr = scr_stats()
+    elif act == "roll":
+        await cb.answer("спрашиваю всех…")
+        sent, missing = await C.roll_call()
+        await cb.message.answer(C.roll_text(sent, missing))
+        return
+    elif act == "who":
+        await cb.answer()
+        await cb.message.answer(C.att_summary(), parse_mode="HTML")
+        return
+    elif act == "report":
+        await cb.answer("отправляю…")
+        await C.send_report()
+        await cb.message.answer("отчёт отправила" + ("" if C.setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
+        return
     elif act == "sync":
         await cb.answer("сохраняю…")
         await asyncio.to_thread(C.export_memory)
