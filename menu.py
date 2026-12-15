@@ -1,10 +1,10 @@
-"""Меню старосты как у Ghostlink: баннер раздела фото (на главной — без подписи), под ним сетка цветных кнопок
-(по две в ряд и во всю ширину, зелёные/синие/серые), эмодзи в тексте кнопок. В разделах — подпись к фото.
-MENU_STYLE=rich — старый вариант rich-сообщением (Bot API 10.2+). Открывается /menu в личке бота."""
+"""Меню старосты /menu. MENU_STYLE=richbuttons (по умолчанию) встраивает кнопки в Rich HTML.
+Режимы rich и photo оставляют отдельную клавиатуру под rich-сообщением или фото."""
 import asyncio
 import html
 import json
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -19,10 +19,9 @@ log = logging.getLogger("ultron.menu")
 router = Router()
 C = None  # модуль бота, задаётся в register()
 PENDING: dict[int, tuple[str, int]] = {}  # user_id -> (что ждём, id)
+ACTIVE: dict[int, int] = {}  # личный чат старосты -> message_id последнего меню
 BANNERS = Path(__file__).resolve().parent / "assets" / "banners"
-import os
-# как у Ghostlink: баннер-фото + сетка цветных кнопок (MENU_STYLE=rich — старое rich-меню с таблицами)
-RICH = {"ok": os.environ.get("MENU_STYLE", "photo") == "rich"}
+RICH = {"ok": True}  # при отказе Telegram отключаем rich до перезапуска
 esc = html.escape
 
 # премиум-эмодзи ProtectStatus (как в Ghostlink) — в тексте rich-сообщения рендерятся
@@ -42,6 +41,7 @@ def em(name: str) -> str:
     return f'<tg-emoji emoji-id="{i}">{fb}</tg-emoji>'
 
 
+RICH_ICONS = {i: em(name) for name, (i, _) in E.items()}
 ICON = {"roll": "check", "who": "profile", "chat": "device", "rules": "warning", "report": "rocket", "persona": "sparkle",
         "notes": "info", "rem": "clock", "people": "profile", "stats": "stats", "sync": "shield", "pick": "device"}
 
@@ -58,6 +58,29 @@ def kb(*rows) -> InlineKeyboardMarkup:
 
 
 BACK = lambda data="m:home": b("◀️ Назад", data)
+
+
+def rich_buttons(k: InlineKeyboardMarkup) -> str:
+    """Сохраняем раскладку клавиатуры и встраиваем кнопки в Rich HTML."""
+    rows = []
+    for row in k.inline_keyboard:
+        buttons = []
+        for btn in row:
+            style = f' style="{esc(btn.style)}"' if btn.style else ""
+            if btn.callback_data is not None:
+                if not 1 <= len(btn.callback_data.encode("utf-8")) <= 64:
+                    raise ValueError("callback_data должна занимать от 1 до 64 байт")
+                attrs = f'type="callback_data"{style} data="{esc(btn.callback_data)}"'
+            elif btn.url:
+                attrs = f'type="url"{style} url="{esc(btn.url)}"'
+            else:
+                continue
+            icon = RICH_ICONS.get(btn.icon_custom_emoji_id)
+            label = (icon + " " if icon else "") + esc(btn.text)
+            buttons.append(f"<tg-button {attrs}>{label}</tg-button>")
+        for i in range(0, len(buttons), 8):
+            rows.append('<tg-button-row align="center">' + "".join(buttons[i:i + 8]) + "</tg-button-row>")
+    return "".join(rows)
 
 
 # ---------- отправка ----------
@@ -98,35 +121,56 @@ def classic(h: str) -> str:
     return h
 
 
+def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> InputRichMessage | None:
+    if not RICH["ok"] or style not in ("richbuttons", "rich"):
+        return None
+    content = f'<img src="tg://photo?id={key}"/>' + body
+    if style == "richbuttons":
+        content += rich_buttons(k)
+    # Лимиты относятся к тексту и блокам, включая строки таблиц. Для длинного экрана
+    # используем фото локально, остальные разделы по-прежнему открываются в rich.
+    blocks = re.findall(r"<(?:img|p|h[1-6]|table|tr|details|blockquote|footer|tg-button-row)\b", content)
+    if len(blocks) > 500 or len(html.unescape(re.sub(r"<[^>]+>", "", content))) > 32768:
+        return None
+    return InputRichMessage(html=content, skip_entity_detection=True,
+                            media=[InputRichMessageMedia(id=key, media=InputMediaPhoto(media=photo(key)))])
+
+
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
-    if RICH["ok"]:
-        rich = InputRichMessage(html=f'<img src="tg://photo?id={key}"/>' + body, skip_entity_detection=True,
-                                media=[InputRichMessageMedia(id=key, media=InputMediaPhoto(media=photo(key)))])
+    style = os.getenv("MENU_STYLE", "richbuttons")  # .env загружается после импорта menu
+    rich = rich_card(key, body, k, style)
+    if rich is not None:
+        markup = {"reply_markup": k} if style == "rich" else {}
         try:
             if message_id:
-                try:
-                    sent = await C.bot(EditMessageText(chat_id=chat_id, message_id=message_id, rich_message=rich,
-                                                       reply_markup=k, parse_mode=None))
-                    cache_photo(key, sent)
-                    return
-                except TelegramBadRequest as e:
-                    if "not modified" in str(e).lower():
-                        return
-                    log.info("rich-меню не отредактировал (%s) — шлю заново", e)
-                    try:
-                        await C.bot.delete_message(chat_id, message_id)
-                    except TelegramBadRequest:
-                        pass
-            sent = await C.bot.send_rich_message(chat_id=chat_id, rich_message=rich, reply_markup=k)
-            cache_photo(key, sent)
-            return
+                sent = await C.bot(EditMessageText(chat_id=chat_id, message_id=message_id, rich_message=rich,
+                                                   parse_mode=None, **markup))
+            else:
+                sent = await C.bot.send_rich_message(chat_id=chat_id, rich_message=rich, **markup)
+                ACTIVE[chat_id] = sent.message_id
         except TelegramBadRequest as e:
-            text = str(e).lower()
-            if "unknown method" in text or "method not found" in text or "rich" in text:
-                log.warning("rich не поддерживается — меню фото+подписью: %s", e)
+            text = e.message.lower()
+            if "not modified" in text:
+                return
+            no_method = "unknown method" in text or "method not found" in text
+            no_rich = "rich" in text and (style == "rich" or "unsupported" in text or "not supported" in text)
+            bad_buttons = style == "richbuttons" and ("button" in text or re.search(r"(unknown|unsupported) (start )?tag", text))
+            if no_method or no_rich or bad_buttons:
+                log.warning("Telegram не поддерживает rich-меню, переключаюсь на фото: %s", e)
                 RICH["ok"] = False
+            elif message_id:
+                log.info("rich-меню не отредактировал (%s) — шлю заново", e)
+                await show(chat_id, key, body, k)
+                try:
+                    await C.bot.delete_message(chat_id, message_id)
+                except TelegramBadRequest:
+                    pass
+                return
             else:
                 raise
+        else:
+            cache_photo(key, sent)
+            return
     # как у Ghostlink: фото + подпись (на главной — только баннер, без текста)
     cap = None if key == "home" else (classic(body) or None)
     if message_id:
@@ -138,6 +182,7 @@ async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, messa
             if "not modified" in str(e).lower():
                 return
     sent = await C.bot.send_photo(chat_id, photo(key), caption=cap, reply_markup=k, parse_mode="HTML")
+    ACTIVE[chat_id] = sent.message_id
     cache_photo(key, sent)
 
 
@@ -367,6 +412,13 @@ async def on_private(m: Message) -> bool:
 async def on_cb(cb: CallbackQuery):
     if not is_owner(cb.from_user.id):
         await cb.answer("это меню старосты")
+        return
+    if not isinstance(cb.message, Message) or cb.message.chat.id != cb.from_user.id:
+        await cb.answer("это меню устарело, открой /menu")
+        return
+    known = ACTIVE.setdefault(cb.from_user.id, cb.message.message_id)  # после перезапуска бота память пустая — меню живое
+    if cb.message.message_id != known:
+        await cb.answer("это меню устарело, открой /menu")
         return
     parts = cb.data.split(":")
     act, args = parts[1], parts[2:]

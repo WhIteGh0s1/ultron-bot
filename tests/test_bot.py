@@ -20,12 +20,15 @@ os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS=""
 sys.path.insert(0, str(ROOT))
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
-from aiogram.types import Chat, ChatMemberMember, Message, MessageId, PhotoSize, Update, User  # noqa: E402
+from aiogram.exceptions import TelegramBadRequest  # noqa: E402
+from aiogram.types import Chat, ChatMemberMember, InlineKeyboardButton, Message, MessageId, PhotoSize, Update, User  # noqa: E402
+from lxml import html  # noqa: E402
 
 import bot as B  # noqa: E402
 import menu as M  # noqa: E402
 import vega_web as W  # noqa: E402
 
+os.environ.pop("MENU_STYLE", None)  # проверяем режим по умолчанию независимо от локального .env
 OWNER, GROUP = 1000001, -100500
 BOT_USER = User(id=9235003238, is_bot=True, first_name="Альтрон", username="Ultron_bad_robot", can_read_all_group_messages=True)
 
@@ -34,6 +37,7 @@ class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.calls, self.mid = [], 5000
+        self.bad_requests = {}
 
     async def close(self):
         pass
@@ -44,6 +48,8 @@ class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
         name = type(method).__name__
+        if name in self.bad_requests:
+            raise TelegramBadRequest(method=method, message=self.bad_requests.pop(name))
         if name == "GetMe":
             return BOT_USER
         if name == "GetChatMember":
@@ -140,10 +146,9 @@ async def feed(**payload):
     await B.dp.feed_update(B.bot, upd(**payload))
 
 
-def cb(data, user=OWNER):
+def cb(data, user=OWNER, mid=None):
     return {"id": str(UID["v"]), "from": {"id": user, "is_bot": False, "first_name": "Староста"}, "chat_instance": "x",
-            "data": data, "message": {"message_id": 777, "date": int(time.time()), "chat": {"id": user, "type": "private"},
-                                      "photo": [{"file_id": "BANNER_FID", "file_unique_id": "b", "width": 1280, "height": 720}]}}
+            "data": data, "message": {"message_id": mid or S.mid, "date": int(time.time()), "chat": {"id": user, "type": "private"}}}
 
 
 # ---------------- тесты ----------------
@@ -368,28 +373,59 @@ async def t_argument_trigger():
     assert S.of("SendPhoto"), "кинул картинку"
 
 
-async def t_menu_open():
+async def open_menu():
     await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
-    r = S.of("SendPhoto")[-1]
-    texts = [x.text for row in r.reply_markup.inline_keyboard for x in row]
-    assert r.chat_id == OWNER and r.caption is None, "главная — только баннер, как у Ghostlink"
-    assert texts[0] == "Перекличка" and texts[-1] == "Сохранить в GitHub", texts
-    assert all(t[0].isalnum() for t in texts), "без эмодзи в тексте кнопок"
-    assert r.reply_markup.inline_keyboard[0][0].icon_custom_emoji_id
+    return S.mid
+
+
+def menu_card(method, key):
+    assert method.chat_id == OWNER and method.reply_markup is None
+    rich = method.rich_message
+    assert rich.skip_entity_detection and len(rich.media) == 1 and rich.media[0].id == key
+    card = html.fragment_fromstring(rich.html, create_parent="div")
+    assert card[0].tag == "img" and card[0].get("src") == f"tg://photo?id={key}"
+    assert card[1].tag != "tg-button-row" and card[-1].tag == "tg-button-row"
+    return card
+
+
+async def t_menu_open():
+    n = len(S.of("SendPhoto"))
+    await open_menu()
+    card = menu_card(S.of("SendRichMessage")[-1], "home")
+    assert len(S.of("SendPhoto")) == n and "Выбери раздел" in card.text_content()
+    rows = card.findall("tg-button-row")
+    keyboard = M.scr_home()[2].inline_keyboard
+    assert len(rows) == len(keyboard)
+    assert rows[0][0].text_content().endswith("Перекличка") and rows[-1][-1].text_content().endswith("Сохранить в GitHub")
+    for row, expected in zip(rows, keyboard):
+        assert row.get("align") == "center" and 1 <= len(row) == len(expected) <= 8
+        for btn, src in zip(row, expected):
+            assert btn.tag == "tg-button" and btn.get("type") == "callback_data"
+            assert btn.get("data") == src.callback_data and btn.get("style") == src.style
+            assert btn.text_content().endswith(src.text)
+            if src.icon_custom_emoji_id:
+                assert btn.find("tg-emoji").get("emoji-id") == src.icon_custom_emoji_id
 
 
 async def t_menu_navigation():
+    mid = await open_menu()
     for data in ("m:chat", "m:act", "m:ch:0.35", "m:mode", "m:rules", "m:notes", "m:rem", "m:persona", "m:people",
                  "m:person:11", "m:stats", "m:home"):
-        n = len(S.of("EditMessageMedia"))
-        await feed(callback_query=cb(data))
-        assert len(S.of("EditMessageMedia")) == n + 1, data
-        cap = S.of("EditMessageMedia")[-1].media.caption
-        assert (cap is None) == (data == "m:home"), (data, cap)
+        n = len(S.of("EditMessageText"))
+        await feed(callback_query=cb(data, mid=mid))
+        assert len(S.of("EditMessageText")) == n + 1, data
+        edit = S.of("EditMessageText")[-1]
+        assert edit.message_id == mid == S.mid and edit.parse_mode is None
+        act = data.split(":")[1]
+        key = {"act": "chat", "ch": "chat", "mode": "chat", "person": "people"}.get(act, act)
+        card = menu_card(edit, key)
+        back = {"home": "m:roll", "person": "m:people"}.get(act, "m:home")
+        assert card.find(f'.//tg-button[@data="{back}"]') is not None, data
     assert B.chance(GROUP) == 0.35 and B.setting(GROUP, "active") is False
 
 
 async def t_menu_input():
+    await open_menu()
     await feed(callback_query=cb("m:addnotes"))
     await feed(message=msg("лаба 3 по базам до пятницы", user=OWNER, chat=OWNER, name="Староста"))
     assert any("лаба 3" in t for _, t in B.notes(GROUP))
@@ -401,6 +437,75 @@ async def t_menu_input():
 async def t_menu_stranger():
     await feed(callback_query=cb("m:home", user=13))
     assert S.of("AnswerCallbackQuery")[-1].text == "это меню старосты"
+
+
+async def t_menu_stale():
+    old = await open_menu()
+    await open_menu()
+    active = B.setting(GROUP, "active")
+    await feed(callback_query=cb("m:act", mid=old))
+    assert "/menu" in S.of("AnswerCallbackQuery")[-1].text
+    assert B.setting(GROUP, "active") == active
+
+
+async def t_menu_buttons():
+    label, data = 'Чат <b> & "тест"', 'm:x:"&<>'
+    link = InlineKeyboardButton(text=label, url="https://example.org/?a=1&b=2")
+    k = M.kb([M.b(label, data, "danger"), link], [M.b(str(i), "я" * 32) for i in range(9)])
+    rows = html.fragment_fromstring(M.rich_buttons(k), create_parent="div")
+    assert [len(row) for row in rows] == [2, 8, 1]
+    btn, url = rows[0]
+    assert btn.text == url.text == label and btn.get("data") == data and btn.get("style") == "danger"
+    assert url.get("type") == "url" and url.get("url") == link.url
+    for invalid in ("", "я" * 33):
+        try:
+            M.rich_buttons(M.kb([M.b("Тест", invalid)]))
+        except ValueError:
+            continue
+        raise AssertionError("пропущен некорректный размер callback_data")
+
+
+async def t_menu_limits():
+    k = M.kb([M.b("X", "m:home")])
+    # Одна буква на кнопке, два блока заняты баннером и рядом кнопок.
+    for body in ("<p>" + "&amp;" * 32767 + "</p>", "<p>x</p>" * 498):
+        assert M.rich_card("chat", body, k, "richbuttons") is not None
+        assert M.rich_card("chat", body + "<p>x</p>", k, "richbuttons") is None
+    assert M.RICH["ok"]
+
+
+async def t_menu_fallback():
+    n = len(S.of("SendRichMessage"))
+    with patch.dict(M.RICH), patch.dict(S.bad_requests, SendRichMessage='Bad Request: Unsupported start tag "tg-button-row"'):
+        mid = await open_menu()
+        photo = S.of("SendPhoto")[-1]
+        assert not M.RICH["ok"] and photo.caption is None
+        assert photo.reply_markup.inline_keyboard[0][0].callback_data == "m:roll"
+        await feed(callback_query=cb("m:chat", mid=mid))
+        edit = S.of("EditMessageMedia")[-1]
+        assert edit.message_id == mid and edit.media.caption and edit.reply_markup
+        await open_menu()
+        assert len(S.of("SendRichMessage")) == n + 1 and S.of("SendPhoto")[-1] is not photo
+
+
+async def t_menu_edit_fallback():
+    mid = await open_menu()
+    n = len(S.of("SendRichMessage"))
+    with patch.dict(M.RICH), patch.dict(S.bad_requests, EditMessageText="Bad Request: buttons are not supported"):
+        await feed(callback_query=cb("m:chat", mid=mid))
+        assert not M.RICH["ok"] and len(S.of("SendRichMessage")) == n
+        assert S.of("EditMessageMedia")[-1].message_id == mid == S.mid
+
+
+async def t_menu_legacy_styles():
+    with patch.dict(os.environ, MENU_STYLE="rich"):
+        await open_menu()
+        rich = S.of("SendRichMessage")[-1]
+        assert rich.reply_markup and "<tg-button" not in rich.rich_message.html
+    with patch.dict(os.environ, MENU_STYLE="photo"):
+        n = len(S.of("SendPhoto"))
+        await open_menu()
+        assert len(S.of("SendPhoto")) == n + 1 and S.of("SendPhoto")[-1].reply_markup
 
 
 async def t_allowed_chats():
