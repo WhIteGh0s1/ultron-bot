@@ -49,6 +49,7 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           OWNER_IDS: ${{ secrets.OWNER_IDS }}
           ALLOWED_CHATS: ${{ vars.ALLOWED_CHATS }}
+          HOME_CHAT_ID: "-1002976871531"   # «Чёрная дыра РПО» — наша группа
           MEMORY_URL: git@github.com:WhIteGh0s1/ultron-memory.git
           GIT_SSH_COMMAND: ssh -i ~/.ssh/memory -o IdentitiesOnly=yes
           DATA_DIR: ${{ runner.temp }}/altron

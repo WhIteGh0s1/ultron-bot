@@ -92,7 +92,10 @@ def classic(h: str) -> str:
     h = re.sub(r"</t[dh]>", " · ", h)
     h = re.sub(r"<br\s*/?>|</p>|<hr\s*/?>|</summary>|</footer>|</blockquote>", "\n", h)
     h = re.sub(r"<(?!/?(b|i|u|s|code|a|tg-emoji)\b)[^>]+>", "", h)
-    return re.sub(r"\n{3,}", "\n\n", h).strip()[:1024]
+    h = re.sub(r"\n{3,}", "\n\n", h).strip()
+    if len(h) > 1024:  # подпись не больше 1024 — режем уже без тегов, чтобы не разорвать HTML
+        h = html.escape(re.sub(r"<[^>]+>", "", h))[:1000].rsplit("\n", 1)[0] + "\n…"
+    return h
 
 
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
@@ -131,8 +134,9 @@ async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, messa
             await C.bot.edit_message_media(chat_id=chat_id, message_id=message_id, reply_markup=k,
                                            media=InputMediaPhoto(media=photo(key), caption=cap, parse_mode="HTML"))
             return
-        except TelegramBadRequest:
-            pass
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                return
     sent = await C.bot.send_photo(chat_id, photo(key), caption=cap, reply_markup=k, parse_mode="HTML")
     cache_photo(key, sent)
 
@@ -433,17 +437,26 @@ async def on_cb(cb: CallbackQuery):
     elif act == "stats":
         scr = scr_stats()
     elif act == "roll":
+        if C.busy.locked():
+            await cb.answer("уже спрашиваю")
+            return
         await cb.answer("спрашиваю всех…")
-        sent, missing = await C.roll_call()
+        async with C.busy:
+            sent, missing = await C.roll_call()
         await cb.message.answer(C.roll_text(sent, missing))
         return
     elif act == "who":
         await cb.answer()
-        await cb.message.answer(C.att_summary(), parse_mode="HTML")
+        for part in C.chunks(C.att_summary()):
+            await cb.message.answer(part, parse_mode="HTML")
         return
     elif act == "report":
+        if C.busy.locked():
+            await cb.answer("уже отправляю")
+            return
         await cb.answer("отправляю…")
-        await C.send_report()
+        async with C.busy:
+            await C.send_report()
         await cb.message.answer("отчёт отправила" + ("" if C.setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
         return
     elif act == "sync":

@@ -66,6 +66,7 @@ ids = lambda s: {int(x) for x in re.findall(r"-?\d+", s or "")}
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 BOT_TITLE = os.environ.get("BOT_TITLE", "Vega")
 ALLOWED_CHATS = ids(os.environ.get("ALLOWED_CHATS"))
+HOME_CHAT_ID = int(os.environ.get("HOME_CHAT_ID") or 0) or None  # наша группа: приветствие, переименование, перекличка
 OWNER_IDS = ids(os.environ.get("OWNER_IDS"))
 BOT_NAMES = [n.strip().lower() for n in os.environ.get("BOT_NAMES", "вега,vega,веги,веге,вегу,вегой").split(",") if n.strip()]
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://tooken.club/v1")
@@ -423,8 +424,9 @@ async def load_custom_emoji():
                 e = st.emoji.replace("️", "")
                 if e not in ("©", "®", "™"):
                     CUSTOM_EMOJI.setdefault(e, st.custom_emoji_id)
-                    if st.custom_emoji_id != CUSTOM_EMOJI[e]:
-                        EXTRA_EMOJI.setdefault(e, []).append(st.custom_emoji_id)
+                    extra = EXTRA_EMOJI.setdefault(e, [])
+                    if st.custom_emoji_id != CUSTOM_EMOJI[e] and st.custom_emoji_id not in extra:
+                        extra.append(st.custom_emoji_id)
     if "♥" in CUSTOM_EMOJI:
         CUSTOM_EMOJI.setdefault("❤", CUSTOM_EMOJI["♥"])
     log.info("кастомных эмодзи: %d", len(CUSTOM_EMOJI))
@@ -519,7 +521,7 @@ def humanize(text: str) -> str:
 
 
 MAT = [(r"бля[дть]*\w*", "блин"), (r"(на|по)ху[йя]\w*", r"\1фиг"), (r"хуйн\w*", "фигня"), (r"ху[йеёяию]\w*", "фиг"),
-       (r"пизд[ецу]\w*", "капец"), (r"пизд\w*", "фиг"), (r"(у|за|вы|до|от|пере)?[её]б[аы]\w*", "офигеть"), (r"сук[аи]\b", "блин"),
+       (r"пизд[ецу]\w*", "капец"), (r"пизд\w*", "фиг"), (r"(у|за|вы|до|от|пере)?[её]б[аы]\w*", "офигеть"), (r"сук[аи]\b", "блин"), (r"[ао]х[уy][еёи]\w*", "офигел"),
        (r"долбо[её]б\w*", "балбес"), (r"муда[кч]\w*", "балбес")]
 
 
@@ -980,8 +982,10 @@ async def is_member(uid: int) -> bool:
 
 def group_people(days: int = 60) -> list[tuple[int, str]]:
     """Кто есть в группе (писал в групповом чате), кроме бота и старосты."""
-    rows = db.execute("SELECT user_id, name FROM messages WHERE chat_id<0 AND user_id>0 AND date>? "
-                      "GROUP BY user_id", (int(time.time()) - days * 86400,)).fetchall()
+    home, rc = home_chat(), setting(0, "report_chat") or 0
+    where = "chat_id=?" if home else "chat_id<0 AND chat_id!=?"  # только наша группа, не чат старост
+    rows = db.execute(f"SELECT user_id, name FROM messages WHERE {where} AND user_id>0 AND date>? GROUP BY user_id",
+                      (home or rc, int(time.time()) - days * 86400)).fetchall()
     return [(u, n) for u, n in rows if u != ME["id"] and u not in OWNER_IDS]
 
 
@@ -1225,6 +1229,7 @@ async def hello_once():
             try:
                 await asyncio.sleep(HELLO_PAUSE)
                 await bot.set_chat_title(home, NEW_TITLE)
+                set_setting(0, "renamed", NEW_TITLE)
             except Exception as e:  # нет прав менять название — скажем старосте
                 for o in OWNER_IDS:
                     try:
@@ -1242,7 +1247,7 @@ async def roll_loop():
         await asyncio.sleep(30)
         try:
             rt, now = setting(0, "report_time"), datetime.now()
-            if rt and not quiet_now() and setting(0, "report_sent") != today():
+            if rt and not quiet_now() and now.weekday() != 6 and setting(0, "report_sent") != today():
                 h, mi = map(int, rt.split(":"))
                 start = now.replace(hour=h, minute=mi, second=0, microsecond=0)
                 if start <= now < start + timedelta(hours=2):
@@ -1251,7 +1256,7 @@ async def roll_loop():
             log.warning("авто-отчёт: %s", e)
         try:
             tm, now = setting(0, "roll_time"), datetime.now()
-            if not tm or quiet_now() or setting(0, "roll_auto") == today():
+            if not tm or quiet_now() or now.weekday() == 6 or setting(0, "roll_auto") == today():
                 continue
             h, mi = map(int, tm.split(":"))
             start = now.replace(hour=h, minute=mi, second=0, microsecond=0)
@@ -1762,16 +1767,17 @@ async def set_commands():
     from aiogram.types import (BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
                                BotCommandScopeChat, BotCommandScopeChatMember)
     cmds = lambda xs: [BotCommand(command=c, description=d) for c, d in xs]
-    await bot.set_my_commands(cmds(PUBLIC_COMMANDS), scope=BotCommandScopeAllPrivateChats())
-    await bot.set_my_commands(cmds(GROUP_COMMANDS), scope=BotCommandScopeAllGroupChats())
+    jobs = [(PUBLIC_COMMANDS, BotCommandScopeAllPrivateChats()), (GROUP_COMMANDS, BotCommandScopeAllGroupChats())]
+    home = home_chat()
     for o in OWNER_IDS:
-        await bot.set_my_commands(cmds(OWNER_COMMANDS), scope=BotCommandScopeChat(chat_id=o))
-        home = home_chat()
+        jobs.append(([c for c in OWNER_COMMANDS if c[0] != "tagall"], BotCommandScopeChat(chat_id=o)))  # в личке /tagall не нужен
         if home:
-            try:
-                await bot.set_my_commands(cmds(OWNER_COMMANDS), scope=BotCommandScopeChatMember(chat_id=home, user_id=o))
-            except Exception as e:
-                log.info("команды старосты в группе: %s", e)
+            jobs.append(([c for c in OWNER_COMMANDS if c[0] not in ("menu", "sync")], BotCommandScopeChatMember(chat_id=home, user_id=o)))
+    for lst, scope in jobs:
+        try:
+            await bot.set_my_commands(cmds(lst), scope=scope)
+        except Exception as e:
+            log.info("команды (%s): %s", type(scope).__name__, e)
 
 
 def owner_cmd(m: Message) -> bool:
@@ -1780,20 +1786,35 @@ def owner_cmd(m: Message) -> bool:
 
 @dp.message(Command("roll"))
 async def cmd_roll(m: Message):
-    if owner_cmd(m):
-        sent, missing = await roll_call()
+    if owner_cmd(m) and not busy.locked():
+        async with busy:
+            sent, missing = await roll_call()
         await m.reply(roll_text(sent, missing))
+
+
+async def cmd_allowed(m: Message) -> bool:
+    if not m.from_user:
+        return False
+    if m.chat.type == ChatType.PRIVATE:
+        return m.from_user.id in OWNER_IDS or await is_member(m.from_user.id)
+    return allowed(m.chat.id)
+
+
+busy = asyncio.Lock()  # перекличка/отчёт не запускаются дважды от быстрых нажатий
 
 
 @dp.message(Command("who"))
 async def cmd_who(m: Message):
-    await m.reply(att_summary(), parse_mode="HTML")
+    if await cmd_allowed(m):
+        for part in chunks(att_summary()):
+            await m.reply(part, parse_mode="HTML")
 
 
 @dp.message(Command("report"))
 async def cmd_report(m: Message):
-    if owner_cmd(m):
-        where = await send_report()
+    if owner_cmd(m) and not busy.locked():
+        async with busy:
+            await send_report()
         await m.reply("отчёт отправила" + ("" if setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
 
 
@@ -1806,6 +1827,8 @@ async def cmd_tagall(m: Message):
 
 @dp.message(Command("link"))
 async def cmd_link(m: Message):
+    if not await cmd_allowed(m):
+        return
     x = lesson()
     if x:
         await m.reply(f"💻 {x['url']}\n{how_to(x['url'])}")
@@ -1833,7 +1856,8 @@ async def private(m: Message):
         return
     uid = m.from_user.id
     owner = uid in OWNER_IDS
-    if owner and any(e.type == "custom_emoji" for e in (m.entities or [])):
+    if owner and any(e.type == "custom_emoji" for e in (m.entities or m.caption_entities or [])) \
+            and not LINK_RE.search(m.text or m.caption or ""):
         try:
             new = await learn_emoji_packs(m)
             await m.answer(f"забрала паки эмодзи: {', '.join(new)}. теперь ставлю и их" if new else "эти паки у меня уже есть")
@@ -1929,7 +1953,7 @@ async def group(m: Message):
             await relay(m)
         except Exception as e:
             log.warning("пересылка из чата старост: %s", e)
-        if not addressed(m) or time.time() - last_call.get(uid, 0) < COOLDOWN:
+        if not addressed(m) or time.time() - last_call.get(uid, 0) < COOLDOWN or too_many(uid):
             return
         last_call[uid] = time.time()
         acts, _ = await decide(m, "direct", False)
@@ -2004,6 +2028,8 @@ def remember_quote(m: Message):
 def home_chat() -> int | None:
     """Чат нашей группы (куда пересылать из чата старост)."""
     rc = setting(0, "report_chat")
+    if HOME_CHAT_ID:
+        return HOME_CHAT_ID
     if setting(0, "home_chat"):
         return setting(0, "home_chat")
     for c in ALLOWED_CHATS:
@@ -2117,7 +2143,7 @@ def route(m: Message, q: str, media_block: str = "") -> str | None:
     if media_block or m.chat.id == setting(0, "report_chat"):
         return SMART_MODEL
     if HARD_WORDS.search(q) or SMART_WORDS.search(q) or len(q) > 220 or q.count("?") >= 2 or LINK_RE.search(q) \
-            or re.search(r"https?://", q):
+            or re.search(r"https?://", q) or text_links(m):
         return SMART_MODEL
     if m.reply_to_message and len(m.reply_to_message.text or m.reply_to_message.caption or "") > 400:
         return SMART_MODEL  # вопрос по длинному тексту
