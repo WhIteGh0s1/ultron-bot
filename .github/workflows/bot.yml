@@ -42,7 +42,7 @@ jobs:
           chmod 600 ~/.ssh/memory
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
 
-      - name: Альтрон
+      - name: Vega
         run: python -X utf8 bot.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}

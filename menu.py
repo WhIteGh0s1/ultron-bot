@@ -210,7 +210,7 @@ def scr_chat(cid: int):
 
 def scr_list(cid: int, what: str):
     items = C.rules(cid) if what == "rules" else C.notes(cid)
-    hint = ("Выполняются всегда. Можно давать прямо в чате: «альтрон новое правило: …»" if what == "rules"
+    hint = ("Выполняются всегда. Можно давать прямо в чате: «вега новое правило: …»" if what == "rules"
             else "Факты о группе: пары, дедлайны, кто за что отвечает")
     rows = "".join(f"<tr><td>{n}</td><td>{esc(t)}</td></tr>" for n, (_, t) in enumerate(items, 1))
     body = (f"<p>{em('device')} <b>{esc(title(cid))}</b></p>"
@@ -227,7 +227,7 @@ def scr_rem(cid: int):
     body = (f"<p>{em('device')} <b>{esc(title(cid))}</b></p>"
             + (f"<table bordered striped><tr><th>#</th><th>Когда</th><th>Что</th></tr>{table}</table>" if table
                else f"<p>{em('clock')} Нет запланированных</p>")
-            + f"<footer>{em('info')} Новые ставятся в чате: «альтрон напомни завтра в 8:30 …»</footer>")
+            + f"<footer>{em('info')} Новые ставятся в чате: «вега напомни завтра в 8:30 …»</footer>")
     dels = [b(f"🗑 {n}", f"m:delrem:{i}", "danger") for n, (i, _, _) in enumerate(rows, 1)]
     return "rem", body, kb(*[dels[i:i + 4] for i in range(0, len(dels), 4)], [BACK()])
 

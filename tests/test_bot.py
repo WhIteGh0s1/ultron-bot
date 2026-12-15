@@ -157,7 +157,7 @@ async def t_silent_save():
 
 async def t_reply():
     SCRIPT.append([{"type": "reply", "text": "Ну привет."}])
-    m = msg("альтрон привет")
+    m = msg("вега привет")
     await feed(message=m)
     sent = S.of("SendMessage")[-1]
     assert sent.reply_parameters.message_id == m["message_id"]
