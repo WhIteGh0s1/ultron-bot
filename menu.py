@@ -160,7 +160,7 @@ def chat_head(cid: int) -> str:
     active = C.setting(cid, "active", True)
     copy = C.setting(cid, "mode", {}).get("mode") == "copy"
     return (f"<p>{em('device')} <b>{esc(title(cid))}</b><br>"
-            f"{em('check') if active else em('cross')} Сам влезает · <b>{pct(C.chance(cid)) if active else 'выкл'}</b><br>"
+            f"{em('check') if active else em('cross')} Сама влезает · <b>{pct(C.chance(cid)) if active else 'выкл'}</b><br>"
             f"{em('sparkle')} Режим · <b>{'копирование' if copy else 'обычный'}</b></p>")
 
 
@@ -199,9 +199,9 @@ def scr_chat(cid: int):
     ch = C.chance(cid)
     body = chat_head(cid) + (
         f"<details><summary>{em('info')} <b>Что это значит</b></summary>"
-        "<p>Шанс — как часто бот сам вставляет реплику, реакцию или стикер, когда к нему не обращались.<br>"
-        "Копирование — бот пишет манерой старосты: его словечки, опечатки, без запятых.</p></details>")
-    k = kb([b("✅ Сам влезает: вкл" if active else "⛔ Сам влезает: выкл", "m:act", "success" if active else "danger")],
+        "<p>Шанс — как часто Вега сама вставляет реплику, реакцию или стикер, когда к ней не обращались.<br>"
+        "Копирование — Вега пишет манерой старосты: его словечки, опечатки, без запятых.</p></details>")
+    k = kb([b("✅ Сама влезает: вкл" if active else "⛔ Сама влезает: выкл", "m:act", "success" if active else "danger")],
            [b(("• " if abs(ch - v) < 0.001 else "") + pct(v), f"m:ch:{v}") for v in (0.05, 0.1, 0.2, 0.35, 0.5)],
            [b("🪞 Режим: копирование" if copy else "🗣 Режим: обычный", "m:mode", "primary")],
            [BACK()])
@@ -265,7 +265,7 @@ def scr_person(uid: int):
     facts = json.loads(f or "[]")
     body = (f"<h4>{em('profile')} {esc(n)}</h4>"
             f"<p>{'@' + esc(u) + '<br>' if u else ''}<code>{uid}</code> · {c} сообщ. · был {when(ls)}</p>"
-            f"<details open><summary>{em('info')} <b>Что бот о нём знает</b></summary>"
+            f"<details open><summary>{em('info')} <b>Что Вега о нём знает</b></summary>"
             + ("".join(f"<p>{k}. {esc(x)}</p>" for k, x in enumerate(facts, 1)) or "<p>ничего</p>") + "</details>")
     dels = [b(f"🗑 {k}", f"m:delfact:{uid}:{k - 1}", "danger") for k in range(1, len(facts) + 1)]
     return "people", body, kb(*[dels[i:i + 4] for i in range(0, len(dels), 4)],
@@ -282,7 +282,7 @@ def scr_stats():
             "<table bordered striped>"
             f"<tr><td>Сообщений за сутки</td><td>{count('SELECT count(*) FROM messages WHERE chat_id=? AND date>=?', cid, day)}</td></tr>"
             f"<tr><td>Всего сообщений</td><td>{count('SELECT count(*) FROM messages')}</td></tr>"
-            f"<tr><td>Бот написал</td><td>{count('SELECT count(*) FROM messages WHERE user_id=?', C.ME['id'])}</td></tr>"
+            f"<tr><td>Вега написала</td><td>{count('SELECT count(*) FROM messages WHERE user_id=?', C.ME['id'])}</td></tr>"
             f"<tr><td>Стикеров знает</td><td>{count('SELECT count(*) FROM stickers')}</td></tr>"
             f"<tr><td>GitHub</td><td>{when(C.setting(0, 'last_sync'))}</td></tr></table>"
             f"<h4>{em('trophy')} Самые болтливые</h4>"
