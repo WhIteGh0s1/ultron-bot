@@ -1,4 +1,5 @@
-"""Меню старосты /menu. MENU_STYLE=richbuttons (по умолчанию) встраивает кнопки в Rich HTML.
+"""Меню старосты /menu. По умолчанию (MENU_STYLE=photo) как у Ghostlink: баннер + растянутые кнопки под ним.
+MENU_STYLE=richbuttons встраивает кнопки в Rich HTML (но Telegram не растягивает их — только left/center/right).
 Режимы rich и photo оставляют отдельную клавиатуру под rich-сообщением или фото."""
 import asyncio
 import html
@@ -137,7 +138,7 @@ def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> Input
 
 
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
-    style = os.getenv("MENU_STYLE", "richbuttons")  # .env загружается после импорта menu
+    style = os.getenv("MENU_STYLE", "photo")  # .env загружается после импорта menu
     rich = rich_card(key, body, k, style)
     if rich is not None:
         markup = {"reply_markup": k} if style == "rich" else {}
@@ -237,8 +238,7 @@ def scr_home():
     body += f"<footer>{em('star')} Выбери раздел</footer>"
     k = kb([b("📋 Перекличка", "m:roll"), b("👀 Кто сегодня", "m:who", "success")],
            [b("⚙️ Настройки", "m:chat"), b("⚡ Правила", "m:rules")],
-           [b("📨 Отчёт старостам", "m:report", "primary"), b("😈 Характер", "m:persona")],
-           [b("📌 Заметки", "m:notes")],
+           [b("😈 Характер", "m:persona", "primary"), b("📌 Заметки", "m:notes")],
            [b("⏰ Напоминания", "m:rem"), b("👥 Люди", "m:people")],
            [b(f"💬 Чат: {title(cid)[:24]}", "m:pick")] if len(chats()) > 1 else None,
            [b("📊 Статистика", "m:stats")],

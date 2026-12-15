@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="altron-test-"))
 os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS="", ACTIVE_CHANCE="0", COOLDOWN="0",
-                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000")
+                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000", MENU_STYLE="richbuttons")
 sys.path.insert(0, str(ROOT))
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
@@ -28,7 +28,7 @@ import bot as B  # noqa: E402
 import menu as M  # noqa: E402
 import vega_web as W  # noqa: E402
 
-os.environ.pop("MENU_STYLE", None)  # проверяем режим по умолчанию независимо от локального .env
+os.environ["MENU_STYLE"] = "richbuttons"  # тесты rich-меню; режим по умолчанию (photo) — в t_menu_photo_default
 OWNER, GROUP = 1000001, -100500
 BOT_USER = User(id=9235003238, is_bot=True, first_name="Альтрон", username="Ultron_bad_robot", can_read_all_group_messages=True)
 
@@ -990,6 +990,19 @@ async def t_commands():
     assert "спросила в личке" in S.of("SendMessage")[-1].text
     await feed(message=msg("/tagall пары отменили", user=OWNER, name="Староста"))
     assert "пары отменили" in S.of("SendMessage")[-1].text and "tg://user" in S.of("SendMessage")[-1].text
+
+
+async def t_menu_photo_default():
+    old = os.environ.pop("MENU_STYLE", "richbuttons")
+    try:
+        M.ACTIVE.clear()
+        await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
+        r = S.of("SendPhoto")[-1]
+        texts = [x.text for row in r.reply_markup.inline_keyboard for x in row]
+        assert r.caption is None and texts[0] == "Перекличка" and "Отчёт старостам" not in texts, texts
+        assert all(t[0].isalnum() for t in texts)
+    finally:
+        os.environ["MENU_STYLE"] = old
 
 
 async def main():
