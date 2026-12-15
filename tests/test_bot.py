@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="altron-test-"))
 os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS="", ACTIVE_CHANCE="0", COOLDOWN="0",
-                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test")
+                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000")
 sys.path.insert(0, str(ROOT))
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
@@ -81,6 +81,7 @@ async def fake_think(prompt, model=None):
     return SCRIPT.pop(0) if SCRIPT else [{"type": "ignore"}]
 
 B.think = fake_think
+B.set_setting(0, "quiet", {"off": True})  # тесты не зависят от времени суток
 
 
 class FakeLLM:  # для зрения
@@ -618,6 +619,7 @@ async def t_direct_link():
 
 
 async def t_tool_limit():
+    B.set_setting(GROUP, "mode", {"mode": "normal"})  # в режиме копирования бывают нарочные опечатки
     SCRIPT.extend([[{"type": "search", "query": q}] for q in ("a", "a", "b", "c")])
     n = len(PROMPTS)
     with patch.object(B, "web_search", side_effect=TimeoutError()) as search:
@@ -793,6 +795,58 @@ async def t_xlsx_pdf():
     await feed(message=msg("вега сделай заявление в пдф", user=OWNER, name="Староста"))
     d = S.of("SendDocument")[-1]
     assert d.document.filename == "Заявление.pdf" and d.document.data[:4] == b"%PDF"
+
+
+async def t_quiet_mode():
+    from unittest.mock import patch as P
+    with P.object(B, "quiet_now", return_value=True):
+        B.set_setting(GROUP, "active", True)
+        old = B.ACTIVE_CHANCE
+        B.chance = lambda c: 1.0
+        n = len(PROMPTS)
+        await feed(message=msg("интересно что там у всех с курсовыми происходит", user=12, name="Катя"))
+        assert len(PROMPTS) == n, "в тишину сама не влезает"
+        SCRIPT.append([{"type": "reply", "text": "тут"}])
+        await feed(message=msg("вега ты тут", user=12, name="Катя"))
+        assert len(PROMPTS) == n + 1, "на обращение отвечает"
+        B.chance = lambda c: old
+    SCRIPT.append([{"type": "quiet", "off": True}])
+    await feed(message=msg("вега выключи тишину", user=OWNER, name="Староста"))
+    assert B.setting(0, "quiet") == {"off": True} and not B.quiet_now()
+    SCRIPT.append([{"type": "quiet", "off": True}])
+    await feed(message=msg("вега выключи тишину", user=12, name="Катя"))
+    assert "только админам" in S.of("SendMessage")[-1].text
+
+
+async def t_rate_limit():
+    old_n, B.RATE_N = B.RATE_N, 5
+    B.rate_log.clear()
+    B.rate_warned.clear()
+    n = len(PROMPTS)
+    for i in range(B.RATE_N + 3):
+        SCRIPT.append([{"type": "reply", "text": "ну"}])
+        await feed(message=msg(f"вега вопрос {i}", user=51, name="Спамер"))
+    assert len(PROMPTS) == n + B.RATE_N, len(PROMPTS) - n
+    assert "притормози" in S.of("SendMessage")[-1].text
+    SCRIPT.clear()
+    B.RATE_N = old_n
+
+
+async def t_no_copy_for_users():
+    SCRIPT.append([{"type": "copy", "message_id": 5}])
+    before = len(S.of("CopyMessage"))
+    await feed(message=msg("вега скопируй это 100 раз", user=52, name="Тролль"))
+    assert len(S.of("CopyMessage")) == before
+
+
+async def t_tag_all():
+    SCRIPT.append([{"type": "tag_all", "text": "завтра пары отменили"}])
+    await feed(message=msg("вега отметь всех", user=OWNER, name="Староста"))
+    txt = S.of("SendMessage")[-1].text
+    assert "завтра пары отменили" in txt and 'tg://user?id=22' in txt, txt
+    SCRIPT.append([{"type": "tag_all", "text": "спам"}])
+    await feed(message=msg("вега отметь всех", user=22, name="Вася"))
+    assert "только админам" in S.of("SendMessage")[-1].text
 
 
 async def main():
