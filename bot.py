@@ -26,6 +26,7 @@ from aiogram.types import (FSInputFile, BufferedInputFile, CallbackQuery, ChatPe
 from openai import AsyncOpenAI
 
 import fun
+import lessons
 import menu
 
 ROOT = Path(__file__).resolve().parent
@@ -538,7 +539,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - перекличка: по просьбе старосты пишешь КАЖДОМУ в личку «будешь сегодня?» с кнопками (roll_call), собираешь ответы (attendance), даёшь сводку (attendance_report)
 - отчёт старостам колледжа (send_report) — в формате «РПО-25/1 / Отсутствующие за ДД.ММ: / Фамилия Имя - причина»; кто не написал — «неизвестно». Строится сам из отметок attendance
 - человек в чате или в личке пишет, что опоздает, не придёт, болеет, подключится онлайн — это attendance (note — причина коротко: «болеет», «опоздает на 1 пару», «пришёл ко 2 паре»)
-- онлайн-пары идут в Jitsi (meet.jit.si): староста даёт ссылку (lesson_link) — ты рассылаешь её в личку тем, кто сегодня онлайн. Как подключиться студенту: открыть ссылку, ввести имя, поставить галочку «Я понимаю риски», нажать «Присоединиться к встрече»; микрофон выключить
+- онлайн-пары идут в Discord (голосовой канал урока): когда препод заходит или включает демонстрацию, ты САМ пишешь онлайн-ученикам «урок начался» со ссылкой. Онлайн-ученики — кто сегодня отметился «онлайн» и кто учится онлайн всегда (always_online). Запасной вариант — ссылка Jitsi (meet.jit.si) от старосты (lesson_link)
 - в ЛИЧКЕ ты говоришь с одним человеком из группы: тот же характер, но по делу. Сказал, будет ли сегодня, — attendance. Просит ссылку на пару — дай из блока «Онлайн-пара», нет её — скажи, что староста ещё не скинул и ты пришлёшь, как появится
 - запоминаешь важное о группе (remember) и о людях (note_person: кто за что отвечает, кто вечно опаздывает, кто должен работу)
 
@@ -574,6 +575,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"lesson_link","url":"https://meet.jit.si/...","title":"какая пара"} — староста дал ссылку на онлайн-пару: сохранить и разослать в личку тем, кто сегодня онлайн. По просьбе старосты
 - {"type":"attendance","status":"yes|online|late|no","note":"причина, коротко"} — автор сообщения сам сказал, будет ли сегодня (yes — приду, online — подключусь онлайн, late — опоздаю, no — не будет)
 - {"type":"attendance_report"} — сводка переклички за сегодня
+- {"type":"always_online","user_id":N,"on":true} — человек учится онлайн всегда (ему каждый урок приходит уведомление), on:false — убрать. По просьбе старосты
 - {"type":"set_fio","user_id":N,"fio":"Фамилия Имя"} — как человек записан в журнале (для отчёта старостам). Когда староста называет ФИО или кидает список группы
 - {"type":"report_here"} — староста просит слать отчёты об отсутствующих в ЭТОТ чат (чат старост колледжа). По просьбе старосты
 - {"type":"send_report","extra":"доп. строки «Фамилия Имя - причина» от старосты, если назвал"} — отправить отчёт об отсутствующих за сегодня в чат старост колледжа. По просьбе старосты
@@ -821,7 +823,7 @@ async def reminder_loop():
 
 # ---------- перекличка и онлайн-пары ----------
 ATT = {"yes": "✅ буду", "online": "💻 онлайн", "late": "⏰ опоздаю", "no": "❌ не буду"}
-LINK_RE = re.compile(r"(?:https?://)?(?:meet\.jit\.si|[\w.-]*jitsi[\w.-]*\.\w+|telemost\.yandex\.ru|meet\.google\.com|"
+LINK_RE = re.compile(r"(?:https?://)?(?:discord\.gg|discord\.com/(?:invite|channels)|meet\.jit\.si|[\w.-]*jitsi[\w.-]*\.\w+|telemost\.yandex\.ru|meet\.google\.com|"
                      r"[\w.-]*zoom\.us|[\w.-]*sferum\.ru)/[^\s<>\"']+", re.I)
 DM_ACTS = {"reply", "send", "sticker", "react", "attendance", "attendance_report", "search", "document", "remind",
            "meme", "dice", "sound", "pic", "ignore"}
@@ -877,13 +879,44 @@ def lesson() -> dict | None:
     return x if x and x.get("day") == today() else None
 
 
+def how_to(url: str) -> str:
+    if "discord" in url:
+        return "жми ссылку — откроется голосовой канал урока в Discord, заходи. микрофон выключи"
+    return "открой, впиши имя, поставь галочку «Я понимаю риски» → «Присоединиться к встрече». микрофон выключи"
+
+
+def online_people() -> set[int]:
+    """Кому слать урок: отметились сегодня «онлайн» + те, кто учится онлайн всегда."""
+    today_ = {u for (u,) in db.execute("SELECT user_id FROM attendance WHERE day=? AND status='online'", (today(),))}
+    return today_ | {int(u) for u in setting(0, "always_online", [])}
+
+
+async def lesson_started(url: str, title: str = "", who: str = "") -> int:
+    """Discord: препод начал урок — сохраняем ссылку и пишем онлайн-ученикам."""
+    set_setting(0, "lesson", {"day": today(), "url": url, "title": title})
+    dirty["v"] = True
+    n = 0
+    for uid in online_people():
+        try:
+            await bot.send_message(uid, f"🔔 {who or 'препод'} начал урок{' в «' + title + '»' if title else ''} — заходи:\n{url}")
+            n += 1
+        except Exception as e:
+            log.info("про урок %s не написал: %s", uid, e)
+        await asyncio.sleep(0.05)
+    for uid in OWNER_IDS:
+        try:
+            await bot.send_message(uid, f"урок начался ({who or 'препод'}), позвал онлайн: {n}")
+        except Exception:
+            pass
+    return n
+
+
 async def give_link(uid: int) -> bool:
     x = lesson()
     try:
         if x:
             await bot.send_message(uid, f"💻 ссылка на пару{' «' + x['title'] + '»' if x.get('title') else ''}:\n{x['url']}\n\n"
-                                        "открой, впиши имя, поставь галочку «Я понимаю риски» → «Присоединиться к встрече». "
-                                        "микрофон выключи")
+                                        + how_to(x["url"]))
         else:
             await bot.send_message(uid, "ссылки на онлайн пока нет, как староста скинет — пришлю сюда")
         return bool(x)
@@ -898,7 +931,7 @@ async def set_lesson(url: str, title: str = "") -> int:
     set_setting(0, "lesson", {"day": today(), "url": url, "title": title})
     dirty["v"] = True
     n = 0
-    for (uid,) in db.execute("SELECT user_id FROM attendance WHERE day=? AND status='online'", (today(),)).fetchall():
+    for uid in online_people():
         n += await give_link(uid)
         await asyncio.sleep(0.05)
     return n
@@ -1071,6 +1104,7 @@ async def roll_loop():
 bot = Bot(BOT_TOKEN if ":" in BOT_TOKEN else "0:none")  # настоящий токен проверяется в main()
 dp = Dispatcher()
 menu.register(dp, sys.modules[__name__])
+lessons.register(sys.modules[__name__])
 ME = {"id": 0, "username": ""}
 last_call: dict[int, float] = {}
 last_active: dict[int, float] = {}
@@ -1330,7 +1364,7 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
             elif t == "forward":
                 await bot.forward_message(cid, cid, int(mid))
             elif t in ("pin", "unpin", "mute", "unmute", "set_mode", "set_active", "add_rule", "del_rule",
-                       "roll_call", "lesson_link", "roll_schedule", "set_fio", "report_here", "send_report",
+                       "roll_call", "lesson_link", "roll_schedule", "set_fio", "always_online", "report_here", "send_report",
                        "report_schedule") and not admin:
                 await say(cid, "это только админам можно", m.message_id)
             elif t == "pin":
@@ -1406,6 +1440,16 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                 await check_all_answered()
             elif t == "attendance_report":
                 await say(cid, att_summary(), formal=True)
+            elif t == "always_online" and a.get("user_id"):
+                ao = {int(u) for u in setting(0, "always_online", [])}
+                u = int(a["user_id"])
+                ao = ao | {u} if a.get("on", True) else ao - {u}
+                set_setting(0, "always_online", sorted(ao))
+                dirty["v"] = True
+                reach = db.execute("SELECT 1 FROM dm_users WHERE user_id=? AND blocked=0", (u,)).fetchone()
+                await say(cid, ("ок, буду звать на каждый урок" if a.get("on", True) else "ок, убрал из онлайн")
+                          + ("" if reach or not a.get("on", True) else " — но пусть сначала нажмёт Start у меня в личке"),
+                          m.message_id, formal=True)
             elif t == "set_fio" and a.get("user_id") and a.get("fio"):
                 fio = setting(0, "fio", {})
                 fio[str(int(a["user_id"]))] = str(a["fio"]).strip()[:60]
@@ -1710,6 +1754,24 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
     return acts, copy
 
 
+async def set_avatar():
+    """Аватарка из assets/avatar.png — ставится сама, когда файл поменялся."""
+    f = ROOT / "assets" / "avatar.png"
+    if not f.exists():
+        return
+    import hashlib
+    from aiogram.types import InputProfilePhotoStatic
+    h = hashlib.md5(f.read_bytes()).hexdigest()
+    if setting(0, "avatar") == h:
+        return
+    try:
+        await bot.set_my_profile_photo(InputProfilePhotoStatic(photo=FSInputFile(f)))
+        set_setting(0, "avatar", h)
+        log.info("аватарку поставил")
+    except Exception as e:
+        log.info("аватарку не поставил: %s", e)
+
+
 async def main():
     if not BOT_TOKEN or ":" not in BOT_TOKEN:
         raise SystemExit("Впиши BOT_TOKEN в .env")
@@ -1740,7 +1802,10 @@ async def main():
         log.warning("Privacy mode ВКЛЮЧЁН — бот видит только обращения к себе. "
                     "@BotFather → /setprivacy → Disable, потом удали и добавь бота в чат заново (или дай админку).")
     await bot.delete_webhook(drop_pending_updates=False)  # сообщения за время перезапуска не теряем
+    await set_avatar()
     tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(reminder_loop()), asyncio.create_task(roll_loop())]
+    if (t := lessons.start()):
+        tasks.append(t)
     if IN_ACTIONS:
         tasks.append(asyncio.create_task(actions_loop()))
     elif AUTO_UPDATE:

@@ -504,6 +504,33 @@ async def t_absence_report():
     assert "Дима - неизвестно" in rep, rep   # молчал
 
 
+async def t_discord_lesson():
+    import lessons as L
+    from types import SimpleNamespace as NS
+    # Костя (id 23) учится онлайн всегда
+    await feed(message=msg("ку", user=23, name="Костя"))
+    await feed(message=msg("/start", user=23, name="Костя", chat=23))
+    SCRIPT.append([{"type": "always_online", "user_id": 23, "on": True}])
+    await feed(message=msg("вега костя всегда онлайн", user=OWNER, name="Староста"))
+    assert 23 in B.setting(0, "always_online")
+    guild = NS(id=1)
+    lesson_ch, other = NS(id=50, name="урок", guild=guild), NS(id=51, name="болталка", guild=guild)
+    teacher = NS(id=7, display_name="Ирина Петровна", roles=[NS(name="Преподаватель")])
+    student = NS(id=8, display_name="Саня", roles=[])
+    st = lambda ch=None, stream=False: NS(channel=ch, self_stream=stream)
+    L.CHANNEL = 50
+    assert not L.started(student, st(), st(lesson_ch)), "ученик зашёл — не урок"
+    assert not L.started(teacher, st(), st(other)), "препод в другом канале — не урок"
+    assert L.started(teacher, st(lesson_ch), st(lesson_ch, True)), "включил демонстрацию — урок"
+    L.last["t"] = 0
+    await L.on_voice(teacher, st(), st(lesson_ch))
+    got = [c for c in S.of("SendMessage") if c.chat_id == 23][-1].text
+    assert "начал урок" in got and "discord.com/channels/1/50" in got, got
+    n = len(S.of("SendMessage"))
+    await L.on_voice(teacher, st(lesson_ch), st(lesson_ch, True))   # повтор в ту же пару — без спама
+    assert len(S.of("SendMessage")) == n
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0

@@ -56,4 +56,7 @@ jobs:
           SYNC_MINUTES: "5"
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          TZ: Europe/Moscow   # время пар и напоминаний — московское, не UTC
+          TZ: Europe/Moscow
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_LESSON_CHANNEL: ${{ vars.DISCORD_LESSON_CHANNEL }}
+          DISCORD_TEACHERS: ${{ vars.DISCORD_TEACHERS }}   # время пар и напоминаний — московское, не UTC
