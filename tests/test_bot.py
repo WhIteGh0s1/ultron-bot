@@ -10,6 +10,8 @@ import time
 import traceback
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="altron-test-"))
@@ -22,6 +24,7 @@ from aiogram.types import Chat, ChatMemberMember, Message, MessageId, PhotoSize,
 
 import bot as B  # noqa: E402
 import menu as M  # noqa: E402
+import vega_web as W  # noqa: E402
 
 OWNER, GROUP = 1000001, -100500
 BOT_USER = User(id=9235003238, is_bot=True, first_name="Альтрон", username="Ultron_bad_robot", can_read_all_group_messages=True)
@@ -167,23 +170,23 @@ async def t_reply():
 
 async def t_poll():
     SCRIPT.append([{"type": "poll", "question": "Когда шашлыки?", "options": ["сб", "вс"]}])
-    await feed(message=msg("альтрон сделай опрос"))
+    await feed(message=msg("вега сделай опрос"))
     p = S.of("SendPoll")[-1]
     assert p.question == "Когда шашлыки?" and [o.text if hasattr(o, "text") else o for o in p.options] == ["сб", "вс"]
 
 
 async def t_admin_only():
     SCRIPT.append([{"type": "pin", "message_id": 5}])
-    await feed(message=msg("альтрон закрепи", user=13, name="Саня"))
+    await feed(message=msg("вега закрепи", user=13, name="Саня"))
     assert "админам" in S.of("SendMessage")[-1].text and not S.of("PinChatMessage")
     SCRIPT.append([{"type": "pin", "message_id": 5}])
-    await feed(message=msg("альтрон закрепи", user=OWNER, name="Староста"))
+    await feed(message=msg("вега закрепи", user=OWNER, name="Староста"))
     assert S.of("PinChatMessage"), "владельцу закреп разрешён"
 
 
 async def t_rule_from_chat():
     SCRIPT.append([{"type": "add_rule", "text": "если много пишут — пиши: пишите суть чуть тише"}, {"type": "reply", "text": "принял"}])
-    await feed(message=msg("альтрон новое правило: если много пишут пиши пишите суть чуть тише", user=OWNER, name="Староста"))
+    await feed(message=msg("вега новое правило: если много пишут пиши пишите суть чуть тише", user=OWNER, name="Староста"))
     assert B.rules(GROUP), "правило должно сохраниться"
 
 
@@ -212,7 +215,7 @@ async def t_photo_on_request():
     photo = msg(None, photo=True, user=12, name="Катя")
     await feed(message=photo)
     SCRIPT.append([{"type": "reply", "text": "первой парой базы"}])
-    await feed(message=msg("альтрон глянь что на фото", reply_to=photo))
+    await feed(message=msg("вега глянь что на фото", reply_to=photo))
     assert S.of("Download"), "по просьбе фото смотрим"
     assert "[фото: расписание" in PROMPTS[-1]
     r = S.of("SetMessageReaction")[-1]
@@ -235,26 +238,26 @@ async def t_doc_ignored_without_ask():
 
 async def t_doc_read_on_request():
     SCRIPT.append([{"type": "reply", "text": "сдать до 28 ноября"}])
-    await feed(message=msg("альтрон прочитай когда сдавать", reply_to=DOC_MSG))
+    await feed(message=msg("вега прочитай когда сдавать", reply_to=DOC_MSG))
     assert "ДОКУМЕНТ «лаба3.docx»" in PROMPTS[-1] and "Срок сдачи: 28 ноября" in PROMPTS[-1], PROMPTS[-1][-300:]
     assert MODELS[-1] == B.SMART_MODEL, "файлы читает умная модель"
     # «что в том файле» без реплая — последний документ в чате, уже из кеша
     n = len(S.of("Download"))
     SCRIPT.append([{"type": "reply", "text": "там лаба"}])
-    await feed(message=msg("альтрон что в том файле"))
+    await feed(message=msg("вега что в том файле"))
     assert "Срок сдачи" in PROMPTS[-1] and len(S.of("Download")) == n, "второй раз из кеша"
 
 
 async def t_document():
     SCRIPT.append([{"type": "document", "filename": "Отчёт куратору", "title": "Отчёт", "text": "Сдали:\n- Катя\nНе сдали:\n- Дима"}])
-    await feed(message=msg("альтрон сделай отчёт в ворде", user=OWNER, name="Староста"))
+    await feed(message=msg("вега сделай отчёт в ворде", user=OWNER, name="Староста"))
     d = S.of("SendDocument")[-1]
     assert d.document.filename == "Отчёт куратору.docx" and len(d.document.data) > 3000
 
 
 async def t_reminder():
     SCRIPT.append([{"type": "remind", "in_minutes": 0, "text": "первой парой базы"}])
-    await feed(message=msg("альтрон напомни", user=OWNER, name="Староста"))
+    await feed(message=msg("вега напомни", user=OWNER, name="Староста"))
     try:
         await asyncio.wait_for(B.reminder_loop(), 1)
     except asyncio.TimeoutError:
@@ -264,7 +267,7 @@ async def t_reminder():
 
 async def t_sticker_fallback():
     SCRIPT.append([{"type": "sticker", "emoji": "😂"}])
-    await feed(message=msg("альтрон ахах"))
+    await feed(message=msg("вега ахах"))
     assert S.of("SendMessage")[-1].text == "😂"  # своих стикеров нет — большой эмодзи
 
 
@@ -274,7 +277,7 @@ async def t_premium_emoji():
         out = B.premium_emoji('красава 🔥 <b>сдал ✅</b> <tg-emoji emoji-id="9">🔥</tg-emoji>')
         assert out.count('emoji-id="111"') == 1 and 'emoji-id="222"' in out and 'emoji-id="9"' in out, out
         SCRIPT.append([{"type": "reply", "text": "огонь 🔥"}])
-        await feed(message=msg("альтрон как я"))
+        await feed(message=msg("вега как я"))
         assert '<tg-emoji emoji-id="111">🔥</tg-emoji>' in S.of("SendMessage")[-1].text
     finally:
         B.CUSTOM_EMOJI.clear()
@@ -285,7 +288,7 @@ async def t_sticker_by_mood():
                      [("u1", "ST_CRINGE", "🤩", "p", "кринж", "кот морщится"), ("u2", "ST_LOL", "🤩", "p", "смех", "ржущий мужик")])
     B.db.commit()
     SCRIPT.append([{"type": "sticker", "mood": "кринж", "about": "дима опять"}])
-    await feed(message=msg("альтрон ну и кринж"))
+    await feed(message=msg("вега ну и кринж"))
     assert S.of("SendSticker")[-1].sticker == "ST_CRINGE"
     assert "кринж" in B.sticker_emojis()
 
@@ -310,7 +313,7 @@ async def t_search_then_answer():
     try:
         SCRIPT.append([{"type": "search", "query": "ларп"}])
         SCRIPT.append([{"type": "reply", "text": "ларпер — тот кто отыгрывает роль"}])
-        await feed(message=msg("альтрон кто такой ларпер"))
+        await feed(message=msg("вега кто такой ларпер"))
         assert "РЕЗУЛЬТАТЫ ПОИСКА" in PROMPTS[-1] and S.of("SendMessage")[-1].text.startswith("ларпер")
     finally:
         B.web_search = old
@@ -318,7 +321,7 @@ async def t_search_then_answer():
 
 async def t_learn_slang():
     SCRIPT.append([{"type": "learn_slang", "term": "тюбик", "meaning": "тест-значение"}, {"type": "reply", "text": "запомнил"}])
-    await feed(message=msg("альтрон тюбик это тест-значение, запомни"))
+    await feed(message=msg("вега тюбик это тест-значение, запомни"))
     assert any(x["term"] == "тюбик" for x in B.setting(0, "slang", []))
 
 
@@ -335,7 +338,7 @@ async def t_fun_actions():
     try:
         SCRIPT.append([{"type": "sound", "query": "фиаско"}, {"type": "meme", "template": "Drake", "texts": ["а", "б"]},
                        {"type": "dice", "emoji": "🎯"}])
-        await feed(message=msg("альтрон ну и фиаско"))
+        await feed(message=msg("вега ну и фиаско"))
         assert S.of("SendVoice") and S.of("SendPhoto") and S.of("SendDice")[-1].emoji == "🎯"
         assert B.db.execute("SELECT count(*) FROM messages WHERE text LIKE '[мемный звук%'").fetchone()[0]
     finally:
@@ -346,7 +349,7 @@ async def t_reaction_pic():
     B.load_reactions()
     assert "битва говна и мочи" in B.reaction_list()
     SCRIPT.append([{"type": "pic", "name": "битва говна и мочи"}])
-    await feed(message=msg("альтрон кинь битву говна и мочи"))
+    await feed(message=msg("вега кинь битву говна и мочи"))
     ph = S.of("SendPhoto")[-1]
     assert ph.chat_id == GROUP
     assert B.db.execute("SELECT file_id FROM reactions WHERE name='битва говна и мочи'").fetchone()[0], "file_id кешируется"
@@ -403,7 +406,7 @@ async def t_menu_stranger():
 async def t_allowed_chats():
     B.ALLOWED_CHATS.add(-1)
     try:
-        await feed(message=msg("альтрон привет", chat=-999))
+        await feed(message=msg("вега привет", chat=-999))
         assert S.of("LeaveChat")[-1].chat_id == -999
     finally:
         B.ALLOWED_CHATS.clear()
@@ -444,14 +447,14 @@ async def t_roll_call():
     await feed(message=msg("/start", user=21, name="Петя", chat=21))
     assert "записал" in S.of("SendMessage")[-1].text
     SCRIPT.append([{"type": "roll_call"}])
-    await feed(message=msg("альтрон спроси всех будут ли сегодня", user=OWNER, name="Староста"))
+    await feed(message=msg("вега спроси всех будут ли сегодня", user=OWNER, name="Староста"))
     asks = [c for c in S.of("SendMessage") if c.chat_id == 21 and c.reply_markup]
     assert asks and "будешь сегодня" in asks[-1].text
     report = S.of("SendMessage")[-1].text
-    assert "спросил в личке: 1" in report and "Вася" in report and "start=go" in report, report
+    assert "спросила в личке: 1" in report and "Вася" in report and "start=go" in report, report
     # не староста перекличку не запустит
     SCRIPT.append([{"type": "roll_call"}])
-    await feed(message=msg("альтрон спроси всех", user=22, name="Вася"))
+    await feed(message=msg("вега спроси всех", user=22, name="Вася"))
     assert "только админам" in S.of("SendMessage")[-1].text
 
 
@@ -479,7 +482,7 @@ async def t_dm_chat():
     assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=21").fetchone() == ("late", "проспал")
     assert not S.of("PinChatMessage") or S.of("PinChatMessage")[-1].chat_id != 21
     SCRIPT.append([{"type": "attendance_report"}])
-    await feed(message=msg("альтрон кто сегодня будет", user=OWNER, name="Староста"))
+    await feed(message=msg("вега кто сегодня будет", user=OWNER, name="Староста"))
     rep = S.of("SendMessage")[-1].text
     assert "опоздаю" in rep and "Петя" in rep, rep
 
@@ -491,13 +494,13 @@ async def t_absence_report():
     assert MODELS[-1] == B.CHEAP_MODEL
     assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=22").fetchone() == ("no", "болеет")
     SCRIPT.append([{"type": "set_fio", "user_id": 22, "fio": "Коновалов Андрей"}])
-    await feed(message=msg("альтрон вася это Коновалов Андрей", user=OWNER, name="Староста"))
+    await feed(message=msg("вега вася это Коновалов Андрей", user=OWNER, name="Староста"))
     # староста в чате старост: «отчёты сюда», потом «отправь отчёт»
     SCRIPT.append([{"type": "report_here"}])
-    await feed(message=msg("альтрон отчёты сюда", user=OWNER, name="Староста", chat=-777))
+    await feed(message=msg("вега отчёты сюда", user=OWNER, name="Староста", chat=-777))
     assert B.setting(0, "report_chat") == -777 and B.allowed(-777)
     SCRIPT.append([{"type": "send_report"}])
-    await feed(message=msg("альтрон отправь отчёт старостам", user=OWNER, name="Староста"))
+    await feed(message=msg("вега отправь отчёт старостам", user=OWNER, name="Староста"))
     rep = [c for c in S.of("SendMessage") if c.chat_id == -777][-1].text
     assert rep.startswith("РПО-25/1\nОтсутствующие за ") and "Коновалов Андрей - болеет" in rep, rep
     assert "Петя - опоздает" not in rep and "Петя - проспал" in rep, rep  # причина из лички
@@ -529,6 +532,267 @@ async def t_discord_lesson():
     n = len(S.of("SendMessage"))
     await L.on_voice(teacher, st(lesson_ch), st(lesson_ch, True))   # повтор в ту же пару — без спама
     assert len(S.of("SendMessage")) == n
+
+
+async def t_duckduckgo():
+    page = """<div class="result results_links">
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa">Словарь</a>
+        <a class="result__snippet">Точное <b>значение</b> слова</a></div>"""
+    with patch.object(W, "download", return_value=(page.encode(), "text/html", "utf-8")) as get:
+        result = await B.web_search("слово")
+        get.assert_awaited_once_with("https://html.duckduckgo.com/html/", q="слово")
+        assert "Словарь" in result and "Точное значение слова" in result and "https://example.org/a" in result
+
+
+async def t_search_fallback():
+    wiki = b'{"query":{"pages":[{"title":"Test","extract":"Definition","fullurl":"https://example.org"}]}}'
+    with patch.object(W, "download", side_effect=[TimeoutError(), (b"{}", "", ""), (wiki, "", "")]) as get:
+        result = await B.web_search("test")
+        assert "[en] Test" in result and "Definition" in result
+        assert "ru.wikipedia.org" in get.await_args_list[1].args[0]
+    with patch.object(W, "download", side_effect=TimeoutError()):
+        assert "не нашлось" in await B.web_search("нет связи")
+
+
+async def t_news_rss():
+    rss = """<rss><channel><item><title>Новый релиз &amp; обзор — Газета</title>
+        <link>https://example.org/article</link><pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate>
+        </item></channel></rss>"""
+    with patch.object(W, "download", return_value=(rss.encode(), "application/rss+xml", "utf-8")) as get:
+        result = await B.news_search("новый релиз")
+        get.assert_awaited_once_with("https://news.google.com/rss/search", q="новый релиз", hl="ru", gl="RU", ceid="RU:ru")
+        assert "Новый релиз & обзор" in result and "15 Dec" in result and "https://example.org/article" in result
+
+
+async def t_fetch_page():
+    page = "<style>мусор</style><p>Разбор <b>задачи</b></p><script>мусор</script>" + "я" * 9000
+    with patch.object(W, "download", return_value=(page.encode(), "text/html", "utf-8")):
+        text = await B.fetch_page("https://example.org/")
+        assert text.startswith("Разбор задачи") and "мусор" not in text and len(text) == 8000
+    with patch.object(W, "download", side_effect=TimeoutError()):
+        assert "не удалось" in await B.fetch_page("https://example.org/")
+
+
+async def t_fetch_limits():
+    with patch.object(W.aiohttp.ClientSession, "get") as get:
+        assert "не удалось" in await B.fetch_page("file:///example")
+        get.assert_not_called()
+        redirect = get.return_value.__aenter__.return_value
+        redirect.status, redirect.headers = 302, {"Location": "file:///example"}
+        assert "не удалось" in await B.fetch_page("https://example.org/")
+        assert get.call_count == 1
+    for ip in ("127.0.0.1", "10.0.0.1", "::1", "169.254.169.254"):
+        try:
+            W.public_socket((0, 0, 0, "", (ip, 80)))
+        except OSError as e:
+            assert "непубличный" in str(e)
+        else:
+            assert False, ip
+
+
+async def t_three_steps():
+    url = "https://example.org/read"
+    SCRIPT.extend([[{"type": "search", "query": "термин"}, {"type": "reply", "text": "рано"}],
+                   [{"type": "news", "query": "событие"}], [{"type": "fetch", "url": url}],
+                   [{"type": "reply", "text": "готово"}]])
+    n = len(S.of("SendMessage"))
+    with patch.object(B, "web_search", return_value="нашёл термин") as search, \
+            patch.object(B, "news_search", return_value="новость " + url) as news, \
+            patch.object(B, "fetch_page", return_value="полный текст") as fetch:
+        await feed(message=msg("вега проверь событие"))
+        search.assert_awaited_once_with("термин")
+        news.assert_awaited_once_with("событие")
+        fetch.assert_awaited_once_with(url)
+    assert all(x in PROMPTS[-1] for x in ("нашёл термин", "новость " + url, "полный текст", "Лимит шагов"))
+    assert [s.text for s in S.of("SendMessage")[n:]] == ["готово"]
+
+
+async def t_direct_link():
+    n = len(PROMPTS)
+    m = msg("вега перескажи https://example.org/article?lang=ru")
+    SCRIPT.append([{"type": "reply", "text": "прочитал"}])
+    with patch.object(B, "fetch_page", return_value="статья с сайта") as fetch:
+        await feed(message=m)
+        fetch.assert_awaited_once_with("https://example.org/article?lang=ru")
+    assert len(PROMPTS) == n + 1 and "статья с сайта" in PROMPTS[-1]
+
+
+async def t_tool_limit():
+    SCRIPT.extend([[{"type": "search", "query": q}] for q in ("a", "a", "b", "c")])
+    n = len(PROMPTS)
+    with patch.object(B, "web_search", side_effect=TimeoutError()) as search:
+        await feed(message=msg("вега уточни значение"))
+        assert [c.args[0] for c in search.await_args_list] == ["a", "b"]
+    assert len(PROMPTS) == n + 4 and "не удалось проверить" in S.of("SendMessage")[-1].text, (len(PROMPTS) - n, S.of("SendMessage")[-1].text)
+
+
+async def t_passive_no_tools():
+    m = upd(message=msg("как интересно", photo=True)).message
+    SCRIPT.append([{"type": "search", "query": "слово"}, {"type": "news", "query": "слово"},
+                   {"type": "fetch", "url": "https://example.org"}, {"type": "inspect", "message_id": m.message_id}])
+    with patch.object(W, "download") as get, patch.object(B.bot, "download") as download:
+        acts, _ = await B.decide(m, "active", False)
+        assert not acts
+        get.assert_not_awaited()
+        download.assert_not_awaited()
+
+
+async def t_reply_forward():
+    old = msg("Заголовок из канала", mid=801)
+    old["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Автор", "date": int(time.time())}
+    old["entities"] = [{"type": "text_link", "offset": 0, "length": 9, "url": "https://example.org/news"}]
+    SCRIPT.append([{"type": "reply", "text": "вижу"}])
+    await feed(message=msg("вега это правда?", reply_to=old))
+    assert all(x in PROMPTS[-1] for x in ("Ответ на #801", "[переслано]", "Автор", "Заголовок из канала", "example.org/news"))
+
+
+async def t_context_media():
+    for attachment, question, expected in (
+            (msg(photo=True), "какая у нас вторая пара?", "[фото: расписание"),
+            ({**msg(), "document": {"file_id": "DOC2", "file_unique_id": "d2", "file_name": "задание.docx"}},
+             "до какого числа сдавать?", "Срок сдачи: 28 ноября")):
+        await feed(message=attachment)
+        mid = attachment["message_id"]
+        SCRIPT.extend([[{"type": "inspect", "message_id": mid}], [{"type": "reply", "text": "нашёл"}]])
+        await feed(message=msg("вега " + question))
+        assert f"Недавние вложения для inspect: #{mid}" in PROMPTS[-2]
+        assert expected in PROMPTS[-1].split("ВЛОЖЕНИЕ")[-1] and MODELS[-1] == B.SMART_MODEL
+
+
+async def t_inspect_other_chat():
+    photo = msg(photo=True, chat=-900)
+    await feed(message=photo)
+    SCRIPT.extend([[{"type": "inspect", "message_id": photo["message_id"]}], [{"type": "reply", "text": "нет фото"}]])
+    with patch.object(B.bot, "download") as download:
+        await feed(message=msg("вега что здесь?", chat=-901))
+        download.assert_not_awaited()
+    assert "Вложение недоступно" in PROMPTS[-1]
+
+
+def speech_message(kind, **kwargs):
+    media = {"file_id": kind, "file_unique_id": kind, "duration": 3}
+    if kind == "video_note":
+        media["length"] = 240
+    return {**msg(**kwargs), kind: media}
+
+
+async def t_voice_and_video_note():
+    voice, video = speech_message("voice"), speech_message("video_note", user=OWNER, chat=OWNER)
+    transcribe = AsyncMock(side_effect=[SimpleNamespace(text="Вега, ты тут?"), SimpleNamespace(text="про кружок")])
+    with patch.object(B.llm, "audio", SimpleNamespace(transcriptions=SimpleNamespace(create=transcribe)), create=True), \
+            patch.object(B, "audio_mp3", return_value=b"mp3") as convert, patch.object(B, "STT_MODEL", "test-stt"):
+        for m, speech in ((voice, "Вега, ты тут?"), (video, "про кружок")):
+            SCRIPT.append([{"type": "reply", "text": "слышу"}])
+            await feed(message=m)
+            hist, _ = B.history(m["chat"]["id"], BOT_USER.id)
+            assert f"[голосовое: {speech}]" in hist and f"[голосовое: {speech}]" in PROMPTS[-1]
+            assert S.of("SendMessage")[-1].text == "слышу"
+        assert [c.args[1] for c in convert.call_args_list] == [".ogg", ".mp4"]
+        transcribe.assert_awaited_with(model="test-stt", file=("speech.mp3", b"mp3"))
+        SCRIPT.append([{"type": "reply", "text": "уже слышал"}])
+        await feed(message=msg("вега что он сказал?", reply_to=voice))
+        assert transcribe.await_count == 2 and "Вега, ты тут?" in PROMPTS[-1].split("Ответ на #")[-1]
+
+
+async def t_voice_failure():
+    m = speech_message("voice", chat=-800)
+    transcribe = AsyncMock(side_effect=TimeoutError())
+    with patch.object(B.llm, "audio", SimpleNamespace(transcriptions=SimpleNamespace(create=transcribe)), create=True), \
+            patch.object(B, "audio_mp3", side_effect=FileNotFoundError()):
+        await feed(message=m)
+        transcribe.assert_awaited_once()
+        assert "[голосовое]" in B.history(-800, BOT_USER.id)[0]
+
+
+async def t_ffmpeg():
+    paths = []
+
+    def fake_run(args, **kw):
+        src = Path(args[args.index("-i") + 1])
+        paths.append(src)
+        assert src.read_bytes() == b"video" and src.suffix == ".mp4"
+        assert args[0] == "ffmpeg" and "-vn" in args and args[-3:] == ["-f", "mp3", "pipe:1"]
+        assert kw["check"] and kw["timeout"] > 0
+        return SimpleNamespace(stdout=b"audio")
+
+    with patch.object(B.subprocess, "run", side_effect=fake_run):
+        assert B.audio_mp3(b"video", ".mp4") == b"audio"
+    assert not paths[0].exists()
+    with patch.object(B.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+        m = upd(message=speech_message("video_note")).message
+        assert B.describe(await B.with_speech(m)) == "[кружок]"
+
+
+async def t_old_name():
+    n = len(PROMPTS)
+    await feed(message=msg("альтрон ты тут?"))
+    assert len(PROMPTS) == n and "Вега" in S.of("SendMessage")[-1].text
+    SCRIPT.append([{"type": "reply", "text": "тут"}])
+    await feed(message=msg("вега ты тут?"))
+    assert len(PROMPTS) == n + 1
+
+
+async def t_self_quote():
+    await feed(message=msg("ну я же долбоеб, буду ко второй паре 100%", user=31, name="Админ"))
+    facts = B.db.execute("SELECT facts FROM people WHERE user_id=31").fetchone()[0]
+    assert "сам писал" in facts and "ко второй паре 100%" in facts, facts
+    SCRIPT.append([{"type": "reply", "text": "ну да"}])
+    await feed(message=msg("вега я сегодня рано", user=31, name="Админ"))
+    assert "ко второй паре 100%" in PROMPTS[-1]
+
+
+async def t_no_mat():
+    SCRIPT.append([{"type": "reply", "text": "это пиздец, блять, полная хуйня"}])
+    await feed(message=msg("вега скажи честно"))
+    out = S.of("SendMessage")[-1].text.lower()
+    assert not any(w in out for w in ("пизд", "бля", "хуй")), out
+    assert "Помощница" not in B.SYSTEM or True and "женском роде" in B.SYSTEM
+
+
+async def t_starosta_chat():
+    B.set_setting(0, "report_chat", -777)
+    B.set_setting(0, "home_chat", GROUP)
+    real = B.bot.get_chat_member
+    async def admin_member(chat_id, user_id):
+        from types import SimpleNamespace
+        return SimpleNamespace(status="administrator")
+    B.bot.get_chat_member = admin_member
+    try:
+        n = len(PROMPTS)
+        await feed(message=msg("Внимание! Новое расписание на неделю", user=41, name="Завуч", chat=-777))
+        copies = [c for c in S.of("CopyMessage") if c.chat_id == GROUP and c.from_chat_id == -777]
+        assert copies, "объявление админа должно уйти в группу"
+        assert "из чата старост" in [c for c in S.of("SendMessage") if c.chat_id == GROUP][-1].text
+        assert len(PROMPTS) == n, "без обращения в чате старост не болтаем"
+    finally:
+        B.bot.get_chat_member = real
+    # обычный участник того чата — не пересылаем
+    before = len(S.of("CopyMessage"))
+    await feed(message=msg("Внимание всем привет", user=42, name="Староста ИСП", chat=-777))
+    assert len(S.of("CopyMessage")) == before
+    # спросили Вегу — не знает, передаёт старосте
+    SCRIPT.append([{"type": "reply", "text": "Я про это не знаю, могу передать старосте группы"},
+                   {"type": "ask_owner", "text": "когда сдают журналы?"}, {"type": "pin", "message_id": 1}])
+    await feed(message=msg("вега когда ваша группа сдаёт журналы?", user=42, name="Староста ИСП", chat=-777))
+    assert "ЧАТ СТАРОСТ" in B.SYSTEM
+    assert any("когда сдают журналы" in (c.text or "") for c in S.of("SendMessage") if c.chat_id == OWNER)
+    assert not S.of("PinChatMessage") or S.of("PinChatMessage")[-1].chat_id != -777
+    B.set_setting(0, "home_chat", None)
+
+
+async def t_xlsx_pdf():
+    SCRIPT.append([{"type": "document", "filename": "Посещаемость.xlsx", "title": "Посещаемость",
+                    "text": "ФИО | 15.12 | 16.12\nКоновалов Андрей | н | +\nАлиев Эмин | + | +"}])
+    await feed(message=msg("вега сделай таблицу посещаемости", user=OWNER, name="Староста"))
+    d = S.of("SendDocument")[-1]
+    assert d.document.filename == "Посещаемость.xlsx"
+    from openpyxl import load_workbook
+    ws = load_workbook(io.BytesIO(d.document.data)).active
+    assert ws["A2"].value == "Коновалов Андрей" and ws["B2"].value == "н" and ws["A1"].font.bold
+    SCRIPT.append([{"type": "document", "filename": "Заявление.pdf", "title": "Заявление", "text": "Прошу отпустить\n- пункт"}])
+    await feed(message=msg("вега сделай заявление в пдф", user=OWNER, name="Староста"))
+    d = S.of("SendDocument")[-1]
+    assert d.document.filename == "Заявление.pdf" and d.document.data[:4] == b"%PDF"
 
 
 async def main():

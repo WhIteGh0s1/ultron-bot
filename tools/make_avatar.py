@@ -1,41 +1,33 @@
-import numpy as np, math, sys
-from PIL import Image, ImageDraw, ImageFilter
-N=1024; SS=3
-rng=np.random.default_rng(7)
-def bg(cx,cy,r,deep=(14,62,214),pale=(206,214,232)):
-    y,x=np.mgrid[0:N,0:N]/N
-    d=np.sqrt(((x-cx)/r)**2+((y-cy)/(r*0.9))**2)
-    t=np.clip(1.15-d,0,1)**0.9; t=np.clip(t,0,1)
-    # второй мягкий отсвет
-    d2=np.sqrt((x-0.8)**2+(y-0.15)**2); t2=np.clip(1-d2/0.6,0,1)**2*0.25
-    deep=np.array(deep); pale=np.array(pale)
-    img=pale*(1-t[...,None])+deep*t[...,None]
-    img=img*(1-t2[...,None])+np.array([140,170,235])*t2[...,None]
-    img+=rng.normal(0,9,(N,N,1))  # зерно
-    return Image.fromarray(np.clip(img,0,255).astype(np.uint8))
-def glyph(arms, core=46, w=44):
-    M=N*SS; im=Image.new("L",(M,M),0); d=ImageDraw.Draw(im); c=M/2
-    for ang,ln,tip,wd in arms:
-        a=math.radians(ang); ex=c+math.cos(a)*ln*SS; ey=c+math.sin(a)*ln*SS
-        steps=120
-        for i in range(steps+1):  # сужающийся луч
-            f=i/steps; r=(wd*(1-0.8*f**0.8))*SS/2
-            px=c+(ex-c)*f; py=c+(ey-c)*f
-            d.ellipse([px-r,py-r,px+r,py+r],fill=255)
-        if tip: d.ellipse([ex-tip*SS,ey-tip*SS,ex+tip*SS,ey+tip*SS],fill=255)
-    d.ellipse([c-core*SS,c-core*SS,c+core*SS,c+core*SS],fill=255)
-    return im.resize((N,N),Image.LANCZOS)
-V={
- "a": ([(-90,250,34,40),(90,250,34,40),(0,250,34,40),(180,250,34,40),(-45,150,22,30),(135,150,22,30),(45,120,0,24),(-135,120,0,24)],50),
- "b": ([(-70,260,36,42),(20,215,30,40),(110,250,36,42),(200,205,30,40),(-160,140,0,26),(65,135,0,26)],48),
- "c": ([(-90,320,0,60),(90,320,0,60),(0,320,0,60),(180,320,0,60),(-45,130,0,30),(45,130,0,30),(135,130,0,30),(-135,130,0,30),(-58,250,30,0)],44),
-}
-for k,(arms,core) in [("c",V["c"])]:
-    b=bg(0.44,0.52,0.7).convert("RGBA"); g=glyph(arms,core)
-    glow=g.filter(ImageFilter.GaussianBlur(28)).point(lambda v:int(v*0.55))
-    white=Image.new("RGBA",(N,N),(255,255,255,0))
-    b=Image.alpha_composite(b,Image.merge("RGBA",(*[Image.new("L",(N,N),235)]*3,glow)))
-    b=Image.alpha_composite(b,Image.merge("RGBA",(*[Image.new("L",(N,N),255)]*3,g)))
-    b.convert("RGB").save(f"{sys.argv[1]}/avatar_{k}.png")
-print("ok")
+import numpy as np, sys
+from PIL import Image, ImageFilter
+src=Image.open(r"C:\Users\otaev\AppData\Local\Temp\claude\3e9ae599eda7bb1e\2196e1aa-d4ce-4cb1-bbea-44993f60a18d\images\1.jpg").convert("RGB")
+a=np.asarray(src).astype(np.float32)
+# белизна: низкая насыщенность и высокая яркость
+mx=a.max(2); mn=a.min(2)
+white=np.clip(((mn-150)/80),0,1)  # фон 74,144,224 → mn≈74 → 0; белое → 1
+H,W=white.shape; ray=white[:, W-12:W-6].max(1)>0.5; white[:, W-6:]=white[:, W-7:W-6]*ray[:,None]  # артефакт рамки справа
+ys,xs=np.where(white>0.9)
+cy,cx=245+43,245  # центр вспышки примерно
+# центр по самой плотной точке
+from PIL import Image as I
+m=I.fromarray((white*255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(25))
+ma=np.asarray(m); cy,cx=np.unravel_index(ma.argmax(),ma.shape)
+half=int(min(cx+60, W-cx+15, cy+15, H-cy+60, 300))
+half=290
+can=np.zeros((2*half,2*half),np.float32)
+x0,y0=cx-half,cy-half
+sx0,sy0=max(0,x0),max(0,y0); sx1,sy1=min(W,x0+2*half),min(H,y0+2*half)
+can[sy0-y0:sy1-y0, sx0-x0:sx1-x0]=white[sy0:sy1,sx0:sx1]
+N=1024
+mask=I.fromarray((can*255).astype(np.uint8)).resize((N,N),I.LANCZOS).filter(ImageFilter.GaussianBlur(1.2))
+mask=np.asarray(mask).astype(np.float32)/255
+mask=np.clip((mask-0.35)/0.3,0,1)[...,None]
+rng=np.random.default_rng(3)
+y,x=np.mgrid[0:N,0:N]/N
+d=np.sqrt(((x-0.4)/0.62)**2+((y-0.55)/0.66)**2)
+t=np.clip(1.05-d,0,1)**0.85
+bg=np.array([214,220,234])*(1-t[...,None])+np.array([18,64,205])*t[...,None]+rng.normal(0,10,(N,N,1))
+img=bg*(1-mask)+255*mask
+I.fromarray(np.clip(img,0,255).astype(np.uint8)).save(sys.argv[1]+"/burst.png")
+print(cx,cy,W,H)
 

@@ -314,7 +314,7 @@ async def open_menu(m: Message) -> None:
     C.set_setting(0, "menu_chat", m.chat.id)
     try:
         await show(m.from_user.id, *scr_home())
-        await m.reply("меню скинул в личку")
+        await m.reply("меню скинула в личку")
     except (TelegramForbiddenError, TelegramBadRequest):
         await m.reply("нажми Start у меня в личке, потом /menu")
 
@@ -424,7 +424,7 @@ async def on_cb(cb: CallbackQuery):
     elif act == "sync":
         await cb.answer("сохраняю…")
         await asyncio.to_thread(C.export_memory)
-        await cb.message.answer("☁️ сохранил в GitHub")
+        await cb.message.answer("☁️ сохранила в GitHub")
         return
     else:
         scr = scr_home()
