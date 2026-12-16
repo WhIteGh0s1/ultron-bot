@@ -1030,6 +1030,20 @@ async def t_menu_anim_fallback():
         M.ANIM["ok"] = True
 
 
+async def t_ask_who():
+    B.set_setting(0, "who_asked", None)
+    await feed(message=msg("/roll", user=OWNER, name="Староста"))
+    asks = [c for c in S.of("SendMessage") if c.chat_id == OWNER and "кто это?" in (c.text or "")]
+    assert asks, "после переклички спрашивает старосту, кто есть кто"
+    n = len(asks)
+    await feed(message=msg("/roll", user=OWNER, name="Староста"))
+    assert len([c for c in S.of("SendMessage") if c.chat_id == OWNER and "кто это?" in (c.text or "")]) == n, "раз в день"
+    SCRIPT.append([{"type": "set_fio", "user_id": 21, "fio": "Петров Пётр"}, {"type": "reply", "text": "записала"}])
+    await feed(message=msg("1 — Петров Пётр", user=OWNER, chat=OWNER, name="Староста"))
+    assert "Люди без ФИО" in PROMPTS[-1]
+    assert B.setting(0, "fio")["21"] == "Петров Пётр"
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0

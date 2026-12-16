@@ -692,7 +692,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"attendance","status":"yes|online|late|no","note":"причина, коротко"} — автор сообщения сам сказал, будет ли сегодня (yes — приду, online — подключусь онлайн, late — опоздаю, no — не будет)
 - {"type":"attendance_report"} — сводка переклички за сегодня
 - {"type":"always_online","user_id":N,"on":true} — человек учится онлайн всегда (ему каждый урок приходит уведомление), on:false — убрать. По просьбе старосты
-- {"type":"set_fio","user_id":N,"fio":"Фамилия Имя"} — как человек записан в журнале (для отчёта старостам). Когда староста называет ФИО или кидает список группы
+- {"type":"set_fio","user_id":N,"fio":"Фамилия Имя"} — как человек записан в журнале (для отчёта старостам). Когда староста называет ФИО или кидает список группы — по нику, имени или номеру из блока «Люди без ФИО» (номер = порядок в этом списке, с 1). Несколько людей — несколько set_fio, потом коротко «записала». Можно несколько за раз
 - {"type":"report_here"} — староста просит слать отчёты об отсутствующих в ЭТОТ чат (чат старост колледжа). По просьбе старосты
 - {"type":"send_report","extra":"доп. строки «Фамилия Имя - причина» от старосты, если назвал"} — отправить отчёт об отсутствующих за сегодня в чат старост колледжа. По просьбе старосты
 - {"type":"report_schedule","time":"09:00"} / {"type":"report_schedule","time":null} — слать отчёт автоматически по будням в это время / выключить. По просьбе старосты
@@ -1079,7 +1079,38 @@ async def roll_call(question: str | None = None) -> tuple[int, list[str]]:
     set_setting(0, "roll", {"day": today(), "q": q, "reported": False, "asked": asked})
     reach = {u for (u,) in db.execute("SELECT user_id FROM dm_users WHERE blocked=0")}
     missing = [n for u, n in group_people() if u not in reach]
+    await ask_who()
     return sent, missing
+
+
+def unknown_fio() -> list[tuple[int, str, str | None]]:
+    """Люди группы, чьё ФИО для отчёта Вега не знает: (id, имя в Telegram, ник)."""
+    fio = setting(0, "fio", {})
+    nick = dict(db.execute("SELECT user_id, username FROM people"))
+    return [(u, n, nick.get(u)) for u, n in group_people() if str(u) not in fio]
+
+
+def unknown_block() -> str:
+    rows = unknown_fio()
+    return ("Люди без ФИО (староста может сказать, кто это — тогда set_fio):\n"
+            + "\n".join(f"- {n}{' @' + un if un else ''} [id {u}]" for u, n, un in rows) + "\n") if rows else ""
+
+
+async def ask_who(force: bool = False):
+    """После переклички — старосте в личку: «кто это?» по никам, чтобы в отчёте были настоящие ФИО. Раз в день."""
+    rows = unknown_fio()
+    if not rows or (not force and setting(0, "who_asked") == today()):
+        return
+    set_setting(0, "who_asked", today())
+    lines = [f"{i}. {html.escape(n)}{' — @' + html.escape(un) if un else ''}" for i, (u, n, un) in enumerate(rows[:40], 1)]
+    text = ("кто это? не знаю их ФИО для отчёта старостам:\n\n" + "\n".join(lines)
+            + "\n\nнапиши (или скажи голосом), например: «@nick — Коновалов Андрей» или «3 — Алиев Эмин»")
+    for o in OWNER_IDS:
+        try:
+            for part in chunks(text):
+                await bot.send_message(o, part, parse_mode="HTML")
+        except Exception as e:
+            log.info("не спросила старосту про ФИО: %s", e)
 
 
 def roll_text(sent: int, missing: list[str]) -> str:
@@ -1789,7 +1820,7 @@ async def tag_all(cid: int, text: str, skip: int = 0):
 
 # ---------- быстрые команды (подсказки по «/») ----------
 OWNER_COMMANDS = [("menu", "меню Веги"), ("roll", "перекличка: спросить всех в личке"), ("who", "кто сегодня будет"),
-                  ("report", "отчёт старостам колледжа"), ("tagall", "отметить всех: /tagall текст"),
+                  ("report", "отчёт старостам колледжа"), ("tagall", "отметить всех: /tagall текст"), ("who_is", "кто это: спросить ФИО по никам"),
                   ("link", "ссылка на онлайн-пару"), ("quiet", "тишина: вкл/выкл"), ("sync", "сохранить память в GitHub")]
 PUBLIC_COMMANDS = [("start", "подключиться к Веге"), ("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
 GROUP_COMMANDS = [("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
@@ -1833,6 +1864,15 @@ async def cmd_allowed(m: Message) -> bool:
 
 
 busy = asyncio.Lock()  # перекличка/отчёт не запускаются дважды от быстрых нажатий
+
+
+@dp.message(Command("who_is"))
+async def cmd_who_is(m: Message):
+    if owner_cmd(m):
+        if unknown_fio():
+            await ask_who(force=True)
+        else:
+            await m.reply("всех знаю по ФИО")
 
 
 @dp.message(Command("who"))
@@ -2271,6 +2311,7 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
             + ("Заметки о группе:\n" + "\n".join(f"[{i}] {t}" for i, t in note_list) + "\n" if note_list else "")
             + people_block(users)
             + att_block(None if m.chat.title else uid)
+            + (unknown_block() if not m.chat.title and uid in OWNER_IDS else "")
             + f"Шаблоны мемов: {fun.template_names(35)}\n"
             + (f"Реакционные картинки (pic): {reaction_list()}\n" if reaction_list() else "")
             + ("" if fun.GIPHY_KEY else "Гифки не подключены — gif не используй.\n")
