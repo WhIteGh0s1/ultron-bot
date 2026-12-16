@@ -687,7 +687,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"news","query":"..."} — свежие новости
 - {"type":"fetch","url":"..."} — прочитать публичную веб-страницу
 - {"type":"inspect","message_id":N} — посмотреть фото или прочитать файл из недавних вложений
-- {"type":"roll_call","question":"..."} — перекличка: каждому из группы в личку вопрос (по умолчанию «будешь сегодня на парах?») с кнопками буду/онлайн/опоздаю/не буду. По просьбе старосты
+- {"type":"roll_call","question":"..."} — ПЕРЕКЛИЧКА. Староста просит «сделай рассылку всем», «разошли всем», «спроси всех», «узнай кто будет/придёт», «кто сегодня будет на парах» (текстом или голосовым) — это ВСЕГДА roll_call, сразу, без уточнений. Перекличка: каждому из группы в личку вопрос (по умолчанию «будешь сегодня на парах?») с кнопками буду/онлайн/опоздаю/не буду. По просьбе старосты
 - {"type":"lesson_link","url":"https://meet.jit.si/...","title":"какая пара"} — староста дал ссылку на онлайн-пару: сохранить и разослать в личку тем, кто сегодня онлайн. По просьбе старосты
 - {"type":"attendance","status":"yes|online|late|no","note":"причина, коротко"} — автор сообщения сам сказал, будет ли сегодня (yes — приду, online — подключусь онлайн, late — опоздаю, no — не будет)
 - {"type":"attendance_report"} — сводка переклички за сегодня
@@ -1332,6 +1332,30 @@ def audio_mp3(raw: bytes, suffix: str) -> bytes:
                               capture_output=True, check=True, timeout=30).stdout
 
 
+STT_ENGINE = os.environ.get("STT_ENGINE", "local")       # local — свой Whisper на сервере; api — через LLM_BASE_URL
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")  # small: ~1.5 с на короткое голосовое на CPU, русский уверенно
+_whisper = {"m": None}
+
+
+def audio_pcm(raw: bytes, suffix: str):
+    """Голосовое/кружок → 16 кГц моно float32 для Whisper (через ffmpeg)."""
+    import numpy as np
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / ("speech" + suffix)
+        path.write_bytes(raw)
+        out = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+                              "-f", "f32le", "pipe:1"], capture_output=True, check=True, timeout=60).stdout
+    return np.frombuffer(out, np.float32)
+
+
+def whisper_text(raw: bytes, suffix: str) -> str:
+    from faster_whisper import WhisperModel
+    if _whisper["m"] is None:
+        _whisper["m"] = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    segs, _ = _whisper["m"].transcribe(audio_pcm(raw, suffix), language="ru", beam_size=1, vad_filter=True)
+    return " ".join(x.text for x in segs).strip()
+
+
 async def with_speech(m: Message) -> Message:
     media = m.voice or m.video_note
     if not media or (media.file_size or 0) > 20 * 1024 * 1024:
@@ -1340,6 +1364,14 @@ async def with_speech(m: Message) -> Message:
         async with asyncio.timeout(75):
             raw = (await bot.download(media.file_id)).read()
             suffix = {"audio/mpeg": ".mp3", "audio/mp4": ".mp4"}.get(m.voice.mime_type, ".ogg") if m.voice else ".mp4"
+            if STT_ENGINE == "local":
+                try:
+                    text = await asyncio.to_thread(whisper_text, raw, suffix)
+                    if text:
+                        log.info("голосовое распознано: %s", text[:80])
+                        return m.model_copy(update={"text": text})
+                except Exception as e:  # нет faster-whisper/ffmpeg — пробуем через API
+                    log.warning("Whisper не сработал (%s) — пробую API", type(e).__name__)
             try:
                 raw = await asyncio.to_thread(audio_mp3, raw, suffix)
                 suffix = ".mp3"

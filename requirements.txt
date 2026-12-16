@@ -8,3 +8,4 @@ openpyxl>=3.1
 python-pptx>=1.0
 discord.py>=2.4
 fpdf2>=2.7
+faster-whisper>=1.1

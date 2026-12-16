@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="altron-test-"))
 os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS="", ACTIVE_CHANCE="0", COOLDOWN="0",
-                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000", MENU_STYLE="richbuttons")
+                  DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000", MENU_STYLE="richbuttons", STT_ENGINE="api")
 sys.path.insert(0, str(ROOT))
 
 from aiogram.client.session.base import BaseSession  # noqa: E402

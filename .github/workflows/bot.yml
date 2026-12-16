@@ -32,6 +32,12 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      - name: Кеш модели распознавания речи (Whisper)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small-v1
+
       - name: ffmpeg для мемных звуков
         run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
