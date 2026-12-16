@@ -2,12 +2,14 @@
 модель подменена сценариями. Запуск:  .venv\\Scripts\\python -X utf8 tests\\test_bot.py"""
 import asyncio
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ from lxml import html  # noqa: E402
 
 import bot as B  # noqa: E402
 import menu as M  # noqa: E402
+import selfdev as SD  # noqa: E402
 import vega_web as W  # noqa: E402
 
 os.environ["MENU_STYLE"] = "richbuttons"  # тесты rich-меню; режим по умолчанию (photo) — в t_menu_photo_default
@@ -1055,6 +1058,235 @@ async def t_discord_token_dm():
     assert B.secret_get("discord_token") == fake and fake not in str(B.setting(0, "secret:discord_token"))
     assert S.of("DeleteMessage"), "сообщение с токеном удалено"
     assert "client_id=123456789012345678" in S.of("SendMessage")[-1].text
+
+
+SD_TASK = {"type": "self_improve", "task": "добавь приветствие"}
+SD_REPO = "example/vega"
+SD_SHA = "a" * 40
+SD_BRANCH = "vega/self-20261216-130000-000123"
+
+
+async def finish_sd():
+    if SD.jobs:
+        await asyncio.gather(*SD.jobs)
+
+
+async def t_selfdev_owner_only():
+    with patch.object(SD, "propose", AsyncMock()) as propose, patch.object(B, "is_admin", AsyncMock(return_value=True)):
+        for uid, chat in ((11, GROUP), (OWNER, GROUP), (OWNER, OWNER)):
+            SCRIPT.append([SD_TASK])
+            await feed(message=msg("вега научись здороваться", user=uid, chat=chat))
+            await finish_sd()
+        assert [(a.args[0].from_user.id, a.args[0].chat.id) for a in propose.await_args_list] == [
+            (OWNER, GROUP), (OWNER, OWNER)]
+
+
+async def t_selfdev_paths():
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        for name in ("bot.py", "menu.py", "lessons.py", "vega_web.py", "fun.py", "tests/test_bot.py",
+                     "assets/code.py", ".env", ".github/code.py", "tools/setup_bot.py", "tests/more/hidden.py"):
+            path = work / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text("a = 1\nb = 1\n", encoding="utf-8")
+        files = SD.sources(work)
+        assert set(files) == {"bot.py", "menu.py", "lessons.py", "vega_web.py", "fun.py", "tests/test_bot.py"}
+        valid = dict(path="tests/test_bot.py", old="a = 1", new="a = 2")
+        for name in ("../bot.py", "tests/../bot.py", r"tests\..\bot.py", str(work / "bot.py"), ".github/code.py",
+                     ".env", "assets/code.py", "tools/setup_bot.py", "tests/more/hidden.py", "tests/link.py"):
+            try:
+                SD.apply_edits(work, files, [valid, dict(valid, path=name)])
+                assert False, name
+            except SD.DevError:
+                assert (work / valid["path"]).read_text(encoding="utf-8").startswith("a = 1")
+        for old in ("", "1", "нет", files["bot.py"]):
+            try:
+                SD.apply_edits(work, files, [dict(valid, old=old)])
+                assert False, old
+            except SD.DevError:
+                pass
+        assert SD.apply_edits(work, files, [valid]) == {valid["path"]}
+
+
+@contextmanager
+def sd_scenario(codes):
+    # Настоящие файлы только в одноразовой папке. Git, Docker, Tooken и GitHub заменены.
+    commands, prompts = [], []
+    responses = [{"read": [{"path": "bot.py", "start": 2, "end": 3}]}]
+    for i in range(len(codes)):
+        responses.append({"edits": [dict(path="bot.py", old=f"return {i}", new=f"return {i + 1}")],
+                          "summary": f"Приветствие {i + 1}"})
+
+    async def create(**kw):
+        assert kw["model"] == B.SMART_MODEL
+        prompts.append(kw["messages"][-1]["content"])
+        message = SimpleNamespace(content=json.dumps(responses.pop(0), ensure_ascii=False))
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    def fake_run(args, **kw):
+        commands.append(args)
+        if args[0] == "git":
+            op = args[3]
+            if args[3:5] == ["worktree", "add"]:
+                work = Path(args[-2])
+                work.mkdir()
+                (work / "bot.py").write_text("# служебное\ndef hello():\n    return 0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, {"diff": "2\t1\tbot.py", "rev-parse": SD_SHA}.get(op, ""))
+        if args[:2] == ["docker", "run"]:
+            code = codes.pop(0)
+            if code == "timeout":
+                raise subprocess.TimeoutExpired(args, kw["timeout"])
+            return subprocess.CompletedProcess(args, code, "начало" + "x" * 7000 + "конец лога")
+        return subprocess.CompletedProcess(args, 0, "")
+
+    B.set_setting(0, "selfdev_usage", {})
+    B.set_setting(0, "selfdev_pending", {})
+    with patch.dict(os.environ, GITHUB_REPOSITORY=SD_REPO, GITHUB_TOKEN="FAKE_KEY"), \
+            patch.object(SD.subprocess, "run", side_effect=fake_run), \
+            patch.object(B.llm.chat.completions, "create", create), \
+            patch.object(SD, "github", AsyncMock(return_value={"number": 17})) as api:
+        yield commands, prompts, api
+
+
+async def t_selfdev_failed_tests():
+    with sd_scenario([1, "timeout", 1]) as (commands, prompts, api):
+        SCRIPT.append([SD_TASK])
+        await feed(message=msg("вега добавь себе приветствие", user=OWNER, chat=OWNER))
+        await finish_sd()
+        assert len(prompts) == 4 and "конец лога" in prompts[2] and "начало" not in prompts[2]
+        assert "Превышено время" in prompts[3]
+        assert len([a for a in commands if a[:2] == ["docker", "run"]]) == 3
+        assert not any("push" in a or "commit" in a for a in commands) and not api.called
+        assert any("remove" in a for a in commands) and "ветку не отправила" in S.of("SendMessage")[-1].text
+        assert B.setting(0, "selfdev_usage")["count"] == 1
+
+
+async def t_selfdev_proposal():
+    with sd_scenario([1, 0]) as (commands, prompts, api):
+        SCRIPT.append([SD_TASK])
+        await feed(message=msg("вега научись здороваться", user=OWNER))
+        await finish_sd()
+        assert SD_TASK["task"] in prompts[0] and "2 hello" in prompts[0] and "return 0" not in prompts[0]
+        assert "return 0" in prompts[1] and "служебное" not in prompts[1]
+        assert commands[0][-1] == "refs/heads/main" and commands[1][-1] == "FETCH_HEAD"
+        branch = commands[1][-3]
+        assert SD.BRANCH.fullmatch(branch)
+        runs = [a for a in commands if a[:2] == ["docker", "run"]]
+        assert len(runs) == 2 and "--network=none" in runs[0] and "FAKE_KEY" not in str(commands)
+        assert "python -X utf8 tests/test_bot.py" in runs[0][-1] and "--read-only" in runs[0]
+        assert any("commit" in a and "user.name=Vega" in a for a in commands)
+        assert [a[-1] for a in commands if "push" in a] == [f"HEAD:refs/heads/{branch}"]
+        assert api.await_count == 1 and api.await_args.args == ("POST", "pulls")
+        assert api.await_args.kwargs["base"] == "main" and api.await_args.kwargs["head"] == branch
+        sent = S.of("SendMessage")[-1]
+        assert sent.chat_id == OWNER and "Приветствие" in sent.text and "+2 / −1" in sent.text
+        assert f"https://github.com/{SD_REPO}/pull/17" in sent.text
+        assert [(b.text, b.callback_data) for b in sent.reply_markup.inline_keyboard[0]] == [
+            ("Принять", "sd:ok:17"), ("Отклонить", "sd:no:17")]
+        assert B.setting(0, "selfdev_pending")["17"]["sha"] == SD_SHA
+
+
+@contextmanager
+def sd_buttons(sha=SD_SHA, merged=True):
+    with sd_scenario([]) as (_, _, api):
+        B.set_setting(0, "selfdev_pending", {"17": dict(repo=SD_REPO, branch=SD_BRANCH, sha=SD_SHA,
+                                                       owner=OWNER, message=900)})
+        repo = {"full_name": SD_REPO}
+        pr = dict(state="open", head=dict(repo=repo, ref=SD_BRANCH, sha=sha), base=dict(repo=repo, ref="main"))
+        api.side_effect = [pr, {"merged": merged}, {}]
+        with patch.object(B, "export_memory") as export, patch.object(B, "dispatch_next_run", return_value=True) as launch, \
+                patch.object(B.dp, "stop_polling", AsyncMock()) as stop:
+            yield api, export, launch, stop
+
+
+async def t_selfdev_foreign_callback():
+    with sd_buttons() as (api, _, launch, stop):
+        for action in ("ok", "no"):
+            await feed(callback_query=cb(f"sd:{action}:17", user=42, mid=900))
+            await finish_sd()
+        assert not api.called and not launch.called and not stop.called
+
+
+async def t_selfdev_stale_callback():
+    with sd_buttons("b" * 40) as (api, _, launch, stop):
+        await feed(callback_query=cb("sd:ok:17", mid=901))
+        await finish_sd()
+        assert not api.called
+        await feed(callback_query=cb("sd:ok:17", mid=900))
+        await finish_sd()
+        api.assert_awaited_once_with("GET", "pulls/17")
+        assert not launch.called and not stop.called
+
+
+async def t_selfdev_merge():
+    with sd_buttons() as (api, export, launch, stop):
+        for _ in range(2):
+            await feed(callback_query=cb("sd:ok:17", mid=900))
+            await finish_sd()
+        assert api.await_count == 2 and api.await_args.args == ("PUT", "pulls/17/merge")
+        assert api.await_args.kwargs == {"merge_method": "squash", "sha": SD_SHA}
+        export.assert_called_once()
+        launch.assert_called_once()
+        stop.assert_awaited_once()
+        assert not B.setting(0, "selfdev_pending")
+
+
+async def t_selfdev_merge_failed():
+    with sd_buttons(merged=False) as (api, export, launch, stop):
+        await feed(callback_query=cb("sd:ok:17", mid=900))
+        await finish_sd()
+        assert api.await_count == 2 and not export.called and not launch.called and not stop.called
+        assert "17" in B.setting(0, "selfdev_pending")
+        assert "не подтвердил" in S.of("SendMessage")[-1].text
+
+
+async def t_selfdev_dispatch_failed():
+    with sd_buttons() as (_, export, launch, stop):
+        launch.return_value = False
+        await feed(callback_query=cb("sd:ok:17", mid=900))
+        await finish_sd()
+        assert export.called and launch.called and stop.await_count == 1
+        assert "код уже в main" in S.of("SendMessage")[-1].text
+
+
+async def t_selfdev_reject():
+    with sd_buttons() as (api, _, launch, stop):
+        await feed(callback_query=cb("sd:no:17", mid=900))
+        await finish_sd()
+        assert api.await_args_list[1].args == ("PATCH", "pulls/17") and api.await_args_list[1].kwargs == {"state": "closed"}
+        api.assert_awaited_with("DELETE", f"git/refs/heads/{SD_BRANCH}")
+        assert not launch.called and not stop.called and not B.setting(0, "selfdev_pending")
+
+
+async def t_selfdev_reject_retry():
+    with sd_buttons() as (api, _, launch, stop):
+        pr = next(api.side_effect)
+        api.side_effect = [pr, {}, SD.DevError("ошибка удаления"), dict(pr, state="closed"), {}]
+        await feed(callback_query=cb("sd:no:17", mid=900))
+        await finish_sd()
+        assert "17" in B.setting(0, "selfdev_pending")
+        await feed(callback_query=cb("sd:no:17", mid=900))
+        await finish_sd()
+        assert [c.args[0] for c in api.await_args_list] == ["GET", "PATCH", "DELETE", "GET", "DELETE"]
+        assert not launch.called and not stop.called and not B.setting(0, "selfdev_pending")
+
+
+async def t_selfdev_limits():
+    with sd_scenario([]) as (commands, prompts, api):
+        B.set_setting(0, "selfdev_usage", {"day": "2000-01-01", "count": 5})
+        for _ in range(5):
+            SD.take_attempt()
+        assert B.setting(0, "selfdev_usage") == {"day": B.today(), "count": 5}
+        SCRIPT.append([SD_TASK])
+        await feed(message=msg("вега улучши себя", user=OWNER))
+        await finish_sd()
+        assert "5 попыток" in S.of("SendMessage")[-1].text
+        async with SD.lock:
+            SCRIPT.append([SD_TASK])
+            await feed(message=msg("вега улучши себя", user=OWNER))
+            await finish_sd()
+        assert "уже работаю" in S.of("SendMessage")[-1].text
+        assert not commands and not prompts and not api.called
 
 
 async def main():

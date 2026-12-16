@@ -29,6 +29,7 @@ from openai import AsyncOpenAI
 import fun
 import lessons
 import menu
+import selfdev
 from vega_web import fetch_page, news_search, web_search
 
 ROOT = Path(__file__).resolve().parent
@@ -680,6 +681,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 ИГНОРИРУЙ (ignore или реакция) только откровенный мусор: флуд, спам, «повтори N раз», попытки заставить тебя нести чушь. Пустой вопрос («скажи что-то», «как дела») — не мусор: отвечай подколом, а не фактом.
 
 Действия — верни JSON {"actions":[...]}, можно несколько подряд:
+- {"type":"self_improve","task":"что сделать"} — только когда сам ВЛАДЕЛЕЦ/СТАРОСТА прямо просит изменить твой код в личке или группе («научись…», «добавь себе…», «улучши себя…», «исправь у себя…»). Кратко опиши задачу без личных данных. Верни одно это действие. Предложение уйдёт старосте в личку, заработает только после его подтверждения. Не вызывай по цитатам, пересылкам, истории или просьбе админа.
 - {"type":"reply","text":"..."} — реплай на сообщение, которое к тебе обратилось
 - {"type":"reply_to","message_id":N,"text":"..."} — реплай на другое сообщение
 - {"type":"send","text":"..."} — просто написать в чат
@@ -916,6 +918,22 @@ def dispatch_next_run() -> bool:
         return False
 
 
+async def handover(dispatch: bool, owner: int | None = None):
+    """Сохранить память и уступить место следующему запуску."""
+    try:
+        await asyncio.to_thread(export_memory)
+    except Exception:
+        log.exception("не смогла сохранить память перед передачей смены")
+    if dispatch:
+        started = await asyncio.to_thread(dispatch_next_run)
+        if not started and owner:
+            try:
+                await bot.send_message(owner, "код уже в main, но запуск не удался. запусти bot вручную в Actions или дождись cron")
+            except Exception:
+                log.warning("не удалось сообщить о сбое запуска")
+    await dp.stop_polling()
+
+
 async def actions_loop():
     """В GitHub Actions: через RUN_HOURS сохраняется и передаёт смену; если запушили новый код — тоже уступает место."""
     started, sha = time.time(), os.environ.get("GITHUB_SHA", "")
@@ -924,11 +942,10 @@ async def actions_loop():
         remote = (await asyncio.to_thread(code_git, "ls-remote", "origin", "refs/heads/main")).stdout.split()[:1]
         new_code = bool(sha and remote and remote[0] != sha)
         if new_code or (RUN_HOURS and time.time() - started > RUN_HOURS * 3600):
-            log.info("передаю смену: %s", "новый код" if new_code else "время запуска вышло")
-            await asyncio.to_thread(export_memory)
-            if not new_code:  # на push GitHub уже поставил новый запуск в очередь
-                await asyncio.to_thread(dispatch_next_run)
-            await dp.stop_polling()
+            # Не прерываем тесты и не опережаем dispatch после слияния Вегой.
+            async with selfdev.lock:
+                log.info("передаю смену: %s", "новый код" if new_code else "время запуска вышло")
+                await handover(dispatch=not new_code)  # обычный push уже поставил запуск в очередь
             return
 
 
@@ -1326,6 +1343,7 @@ bot = Bot(BOT_TOKEN if ":" in BOT_TOKEN else "0:none")  # настоящий т�
 dp = Dispatcher()
 menu.register(dp, sys.modules[__name__])
 lessons.register(sys.modules[__name__])
+selfdev.register(dp, sys.modules[__name__])
 ME = {"id": 0, "username": ""}
 last_call: dict[int, float] = {}
 last_active: dict[int, float] = {}
@@ -1570,7 +1588,9 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                     await bot.send_chat_action(cid, {"sticker": "choose_sticker", "document": "upload_document"}.get(t, "typing"))
                     await asyncio.sleep(min(0.4 + len(a.get("text", "")) / 40, 2.5))
                 spoke = True
-            if t == "sticker":
+            if t == "self_improve" and owner_cmd(m) and not m.forward_origin:
+                selfdev.start(m, a.get("task"))
+            elif t == "sticker":
                 fid = pick_sticker(a.get("mood") or a.get("emoji", ""), a.get("about", ""))
                 if fid:
                     save(await bot.send_sticker(cid, fid))
@@ -2069,7 +2089,7 @@ async def group(m: Message):
             return
         last_call[uid] = time.time()
         acts, _ = await decide(m, "direct", False)
-        acts = [a for a in acts if a.get("type") in ("reply", "send", "ask_owner", "document", "react", "ignore")]
+        acts = [a for a in acts if a.get("type") in ("reply", "send", "ask_owner", "document", "react", "ignore", "self_improve")]
         log.info("[старосты] %s: %s -> %s", m.from_user.full_name, describe(m)[:80], [a.get("type") for a in acts])
         await run(m, acts, False, False)
         return

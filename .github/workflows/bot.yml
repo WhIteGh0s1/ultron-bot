@@ -15,11 +15,13 @@ concurrency:
   cancel-in-progress: false   # второй запуск ждёт, пока первый передаст смену
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
   actions: write   # чтобы бот сам запускал следующую смену
 
 jobs:
   run:
+    if: github.ref == 'refs/heads/main'  # ручной запуск из ветки с предложением не должен поднимать бота
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
