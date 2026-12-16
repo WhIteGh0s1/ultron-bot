@@ -701,6 +701,7 @@ async def t_fetch_limits():
 
 
 async def t_three_steps():
+    B.set_setting(GROUP, "mode", {"mode": "normal"})  # проверяем точный текст без случайных опечаток
     url = "https://example.org/read"
     SCRIPT.extend([[{"type": "search", "query": "термин"}, {"type": "reply", "text": "рано"}],
                    [{"type": "news", "query": "событие"}], [{"type": "fetch", "url": url}],
@@ -977,6 +978,7 @@ async def t_hello_once():
     hello = [c for c in S.of("SendMessage") if c.chat_id == GROUP][-1].text
     assert "меня зовут Вега" in hello and "start=go" in hello
     assert S.of("SetChatTitle")[-1].title == "Collisium"
+    assert B.group_chats()[GROUP] == "Collisium"
     n = len(S.of("SendMessage"))
     await asyncio.wait_for(B.hello_once(), 5)   # второй раз не здоровается
     assert len(S.of("SendMessage")) == n
@@ -1287,6 +1289,100 @@ async def t_selfdev_limits():
             await finish_sd()
         assert "уже работаю" in S.of("SendMessage")[-1].text
         assert not commands and not prompts and not api.called
+
+
+COLLISIUM = -1002976871531
+
+
+def add_collisium():
+    m = msg("привет всем", user=888, name="Юля", chat=COLLISIUM)
+    m["chat"]["title"] = "Collisium"
+    B.save(upd(message=m).message)
+
+
+async def t_owner_chats_prompt():
+    add_collisium()
+    B.db.execute("INSERT OR REPLACE INTO chats VALUES(?,?)", (123, "Личная переписка"))
+    with patch.object(B, "HOME_CHAT_ID", COLLISIUM):
+        B.set_setting(0, "report_chat", -777)
+        B.db.execute("INSERT OR REPLACE INTO chats VALUES(?,?)", (-777, "Совет"))
+        for cid in (OWNER, GROUP):
+            await feed(message=msg("вега в каких ты группах?", user=OWNER, chat=cid))
+            prompt = PROMPTS[-1]
+            assert "Твои чаты" in prompt and f"«Collisium» [id {COLLISIUM}] — наша группа" in prompt
+            assert "«Совет» [id -777] — чат старост" in prompt and "Личная переписка" not in prompt
+
+
+async def t_send_to_typo_pin():
+    add_collisium()
+    SCRIPT.append([{"type": "send_to", "chat": "cOLisIum", "text": "Сбор в 9.", "pin": True}])
+    await feed(message=msg("напиши в чат Colisium про сбор и закрепи там", user=OWNER, chat=OWNER))
+    sent, ack = S.of("SendMessage")[-2:]
+    assert sent.chat_id == COLLISIUM and sent.text == "Сбор в 9." and not sent.reply_parameters
+    pin = S.of("PinChatMessage")[-1]
+    assert pin.chat_id == COLLISIUM and pin.message_id == S.mid - 1
+    assert ack.chat_id == OWNER and ack.text == "отправила в «Collisium»"
+
+
+async def t_send_to_owner_only():
+    add_collisium()
+    actions = [{"type": "send_to", "chat": COLLISIUM, "text": "спам", "pin": True},
+               {"type": "poll", "chat": COLLISIUM, "question": "когда?", "options": ["утро", "вечер"]},
+               {"type": "tag_all", "chat": COLLISIUM, "text": "спам"}]
+    start = len(S.calls)
+    with patch.object(B, "is_admin", AsyncMock(return_value=True)):
+        for cid in (888, GROUP):
+            SCRIPT.append(actions)
+            await feed(message=msg("вега отправь в Collisium", user=888, chat=cid))
+            assert "Твои чаты" not in PROMPTS[-1]
+    assert not any(c.chat_id == COLLISIUM for c in S.calls[start:] if hasattr(c, "chat_id"))
+
+
+async def t_send_to_unknown():
+    add_collisium()
+    for chat in ("Несуществующая группа", -1002976871532, OWNER):
+        n = len(S.of("SendMessage"))
+        SCRIPT.append([{"type": "send_to", "chat": chat, "text": "секрет"}])
+        await feed(message=msg("отправь в другой чат", user=OWNER, chat=OWNER))
+        answer, = S.of("SendMessage")[n:]
+        assert answer.chat_id == OWNER and "Collisium" in answer.text and str(COLLISIUM) in answer.text
+
+
+async def t_send_to_similar_names():
+    chats = {GROUP: "Collisium", -777: "Колледж"}
+    assert B.find_chat("CAllisiAm", chats) == GROUP
+    assert B.find_chat("Collisium", {**chats, -123: "COLLISIUM"}) is None
+    assert B.find_chat("Группа 3", {-1: "Группа 1", -2: "Группа 2"}) is None
+
+
+async def t_remote_poll_tag_all():
+    add_collisium()
+    SCRIPT.append([{"type": "poll", "chat": str(COLLISIUM), "question": "Идём?", "options": ["да", "нет"]},
+                   {"type": "tag_all", "chat": COLLISIUM, "text": "голосуем"}])
+    await feed(message=msg("вега создай опрос в Collisium и отметь всех там", user=OWNER))
+    assert S.of("SendPoll")[-1].chat_id == COLLISIUM
+    tags, ack = S.of("SendMessage")[-2:]
+    assert tags.chat_id == COLLISIUM and "tg://user?id=888" in tags.text and "tg://user?id=22" not in tags.text
+    assert ack.chat_id == GROUP
+
+
+async def t_send_to_pin_failed():
+    add_collisium()
+    S.bad_requests["PinChatMessage"] = "not enough rights"
+    SCRIPT.append([{"type": "send_to", "chat": COLLISIUM, "text": "Сбор", "pin": True}])
+    await feed(message=msg("отправь и закрепи в Collisium", user=OWNER, chat=OWNER))
+    sent, ack = S.of("SendMessage")[-2:]
+    assert sent.chat_id == COLLISIUM and ack.chat_id == OWNER and "закрепить не смогла" in ack.text
+
+
+async def t_group_chat_membership():
+    chat = Chat(id=-55555, type="supergroup", title="Практика")
+    await B.joined(SimpleNamespace(chat=chat, new_chat_member=SimpleNamespace(status="member")))
+    assert B.group_chats()[chat.id] == chat.title
+    with patch.object(B, "ALLOWED_CHATS", {GROUP}):
+        assert chat.id not in B.group_chats()
+    await B.joined(SimpleNamespace(chat=chat, new_chat_member=SimpleNamespace(status="left")))
+    assert chat.id not in B.group_chats()
 
 
 async def main():
