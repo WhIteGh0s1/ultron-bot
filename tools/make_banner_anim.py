@@ -20,23 +20,28 @@ BOIL_EVERY = 2     # контуры меняются раз в 2 кадра — 
 DEEP = [np.array(c, np.float32) for c in ((18, 64, 205), (70, 42, 200), (12, 104, 214))]  # синий, фиолетовый, голубой
 
 
-def deep_color(t: float) -> np.ndarray:
-    """Плавный цикл по трём оттенкам."""
-    x = (t % 1) * len(DEEP)
-    i = int(x)
-    a = (1 - math.cos((x - i) * math.pi)) / 2
-    return DEEP[i] * (1 - a) + DEEP[(i + 1) % len(DEEP)] * a
+DEEP = np.array((18, 64, 205), np.float32)   # один синий — без переливов цвета
+PALE = np.array((214, 220, 234), np.float32)
+YY, XX = np.mgrid[0:H, 0:W].astype(np.float32)
 
 
-def background(grain: np.ndarray, cu: float, cv: float, deep: np.ndarray) -> np.ndarray:
-    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
-    d = np.sqrt(((x / W - cu) / 0.62) ** 2 + ((y / H - cv) / 0.95) ** 2)
-    t = np.clip(1.05 - d, 0, 1)[..., None] ** 0.85
-    return np.array([214, 220, 234], np.float32) * (1 - t) + deep * t + grain
+def blob(cu: float, cv: float, ru: float, rv: float) -> np.ndarray:
+    d = np.sqrt(((XX / W - cu) / ru) ** 2 + ((YY / H - cv) / rv) ** 2)
+    return np.clip(1.05 - d, 0, 1) ** 0.85
+
+
+def background(grain: np.ndarray, cu: float, cv: float, ph: float, seed: int) -> np.ndarray:
+    """Синее размытое пятно ходит туда-обратно, второе (светлее) — навстречу; у каждого баннера своя траектория."""
+    rng = np.random.default_rng(seed)
+    ax, ay, bx, by = rng.uniform(0.10, 0.18), rng.uniform(0.06, 0.12), rng.uniform(0.12, 0.2), rng.uniform(0.08, 0.14)
+    t1 = blob(cu + ax * math.sin(ph), cv + ay * math.sin(2 * ph + 0.7), 0.62, 0.95)
+    t2 = 0.45 * blob(1 - cu - bx * math.sin(ph + 1.9), 1 - cv + by * math.cos(ph), 0.42, 0.6)
+    t = np.clip(t1 + t2, 0, 1)[..., None]
+    return PALE * (1 - t) + DEEP * t + grain
 
 
 class Burst:
-    """Вспышка в полярных координатах: радиальное растяжение зависит от угла — так лучи растут по-разному."""
+    """Вспышка: каждый луч сам по себе плавно укорачивается и возвращается (без изгибов), центр на месте."""
 
     def __init__(self, size: int, seed: int):
         m = Image.open(mb.MASK).convert("L").resize((size, size), Image.LANCZOS).filter(ImageFilter.GaussianBlur(1))
@@ -48,8 +53,23 @@ class Burst:
         self.r = np.sqrt(dx ** 2 + dy ** 2)
         self.th = np.arctan2(dy, dx)
         self.c = c
+        # находим лучи: пики «массы» маски по углу за пределами центра
+        bins = 360
+        idx = ((self.th + math.pi) / (2 * math.pi) * bins).astype(int) % bins
+        w = self.m * (self.r > size * 0.12)
+        hist = np.bincount(idx.ravel(), weights=w.ravel(), minlength=bins)
+        hist = np.convolve(np.r_[hist[-6:], hist, hist[:6]], np.ones(7) / 7, "same")[6:-6]
+        peaks = [i for i in range(bins) if hist[i] > hist.max() * 0.08
+                 and hist[i] >= hist[(i - 1) % bins] and hist[i] >= hist[(i + 1) % bins]]
+        merged = []
+        for p in peaks:  # соседние пики — один луч
+            if merged and (p - merged[-1]) < 6:
+                continue
+            merged.append(p)
+        self.rays = np.array([(p + 0.5) / bins * 2 * math.pi - math.pi for p in merged], np.float32)
         rng = np.random.default_rng(seed)
-        self.k = [(int(rng.integers(3, 7)), rng.uniform(0, 2 * math.pi), rng.uniform(0.08, 0.16)) for _ in range(3)]
+        self.phase = rng.uniform(0, 2 * math.pi, len(self.rays)).astype(np.float32)
+        self.speed = rng.choice([1, 1, 2], len(self.rays))   # кто-то «дышит» быстрее — живее
         self.boil = [self.noise(seed * 7 + i) for i in range(3)]
 
     def noise(self, seed: int) -> np.ndarray:
@@ -58,11 +78,12 @@ class Burst:
         return np.asarray(small.resize((self.size, self.size), Image.BICUBIC), np.float32) / 255 - 0.5
 
     def frame(self, ph: float, rot: float, boil_i: int) -> np.ndarray:
-        th = self.th - rot
-        s = np.ones_like(th)
-        for n, p0, amp in self.k:  # несколько волн по углу, бегущих во времени: лучи растут и сжимаются по очереди
-            s += amp * np.sin(n * th + p0 + ph * (1 if n % 2 else -1))
-        core = np.clip((self.r - 40) / 60, 0, 1)  # центр не тянем
+        # длина луча: 1 → 0.72 → 1, у каждого луча своя фаза
+        k = 1 - 0.28 * (0.5 - 0.5 * np.cos(self.speed * ph + self.phase))
+        th = self.th - rot  # угол в системе исходной картинки
+        diff = np.abs(((th[..., None] - self.rays) + math.pi) % (2 * math.pi) - math.pi)
+        s = k[diff.argmin(-1)]
+        core = np.clip((self.r - self.size * 0.06) / (self.size * 0.08), 0, 1)  # центр звезды не трогаем
         s = 1 + (s - 1) * core
         src_r = self.r / s
         sx = self.c + src_r * np.cos(th)
@@ -113,9 +134,10 @@ def make(key: str, title: str, num: str, sub: str, foot: str, seed: int):
         t = f / N
         ph = 2 * math.pi * t
         bi = (f // BOIL_EVERY) % 3
-        img = background(grain, cu + 0.05 * math.cos(ph), cv + 0.06 * math.sin(ph), deep_color(t))
-        mask = burst.frame(ph, math.radians(-ang) + math.radians(4) * math.sin(ph), bi)
-        mb.paste(img, mask, bx, by)
+        img = background(grain, cu, cv, ph, seed)
+        mask = burst.frame(ph, math.radians(-ang) + math.radians(3) * math.sin(ph), bi)
+        # звезда плавно ходит туда-сюда (по горизонтали шире, по вертикали чуть-чуть)
+        mb.paste(img, mask, int(bx + 38 * math.sin(ph)), int(by + 14 * math.sin(2 * ph)))
         if True:  # текст — каждый кадр, чтобы движение было плавным
             layer = text_layer(title, num, sub, foot, seed, ph, bi)
             txt = (np.asarray(layer.split()[3], np.float32)[..., None] / 255, np.asarray(layer.convert("RGB"), np.float32))
