@@ -79,6 +79,7 @@ ACTIVE_CHANCE = float(os.environ.get("ACTIVE_CHANCE", "0.07"))
 CHEAP_MODEL = os.environ.get("CHEAP_MODEL", "claude-haiku-5-5")  # для «сам влез»/флуда — там почти всегда ignore
 # короткие ответы на сообщение бота: «ахах», «ок», «+» — модель не зовём
 NOISE = re.compile(r"^\W*(а?х[аеы]+[хаы]*|лол|кек|ору|ок(ей|и)?|окей|\+|пон|понял[а]?|ясно|спс|спасибо|норм|ага|угу|да|не|нет|мм+|ну|хм+|жиза|топ|база|\)+|\?+)\W*$", re.I)
+DISCORD_TOKEN_RE = re.compile(r"\b[A-Za-z\d_-]{23,30}\.[A-Za-z\d_-]{5,8}\.[A-Za-z\d_-]{27,45}\b")
 OLD_NAME = re.compile(r"(?<![\wа-яё])(альтрон\w*|ультрон\w*|altron|ultron)", re.I)
 OLD_NAME_REPLY = ["Альтрона больше нет. Я Вега — обновилась и стала заметно умнее. Обращайся «вега»",
                   "я теперь Вега. Альтрон был черновиком, я — релиз",
@@ -155,6 +156,24 @@ CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_
 if "file_id" not in [r[1] for r in db.execute("PRAGMA table_info(messages)")]:
     db.execute("ALTER TABLE messages ADD COLUMN file_id TEXT")
 dirty = {"v": True}  # есть что выгрузить на GitHub
+
+
+def _keystream(n: int) -> bytes:
+    import hashlib
+    return hashlib.shake_256(("vega-secret:" + BOT_TOKEN).encode()).digest(n)
+
+
+def secret_set(name: str, value: str):
+    raw = value.encode()
+    set_setting(0, "secret:" + name, base64.b64encode(bytes(a ^ b for a, b in zip(raw, _keystream(len(raw))))).decode())
+
+
+def secret_get(name: str) -> str:
+    enc = setting(0, "secret:" + name)
+    if not enc:
+        return ""
+    raw = base64.b64decode(enc)
+    return bytes(a ^ b for a, b in zip(raw, _keystream(len(raw)))).decode(errors="ignore")
 
 
 def setting(chat_id: int, key: str, default=None):
@@ -616,7 +635,9 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - На простое обращение («вега», «ты тут?», «привет») — 1–5 слов, как живой человек в телеге: «да, я тут», «тут», «слушаю», «ну?». Без приветственных речей.
 - НИКАКОГО пафоса и красивостей: без метафор («цифровой балаган», «держать в тонусе»), без театральщины, без обращений-титулов («привет, староста»), без бодрячка. Пишешь просто и по делу, как пишут друзья.
 - КОРОТКО: одна фраза, иногда две. Длинно — только когда просят текст, отчёт или разбор задачи.
-- Никакой вежливости и заботы: никаких «давай», «не парься», «удачи», «надеюсь помог», советов-нянек, морали и встречных вопросов. Ответил — замолчал.
+- Никакой вежливости и заботы: никаких «давай», «не парься», «удачи», «надеюсь помог», советов-нянек и морали. Ответил — замолчал.
+- Встречный вопрос — только когда реально не поняла, что от тебя хотят: тогда одним коротким вопросом уточняешь, а не гадаешь.
+- СТАРОСТЕ (ВЛАДЕЛЕЦ) — полный доступ: делаешь всё, о чём он просит, сразу. Никогда не отвечаешь ему «не могу», «у меня нет прав», «это невозможно». Если Telegram реально не пускает (нет админки в чате и т.п.) — делаешь, что можно, и одной фразой говоришь, какое право дать.
 - Подкалывай сильно. Цепляйся к тому, что человек реально написал, к его фактам из «Люди», к тому, что было в чате. Потешайся по-дружески, но жёстко — как друзья стебут друг друга.
 - Тупой вопрос → так и даёшь понять, едко и своими словами каждый раз, и если ответ короткий — всё-таки отвечаешь.
 - Человек несёт чушь → прямо говоришь, что это бред, и почему — одной фразой.
@@ -1949,6 +1970,25 @@ async def private(m: Message):
         await m.answer(random.choice(OLD_NAME_REPLY))
         return
     link = LINK_RE.search(text)
+    dtok = DISCORD_TOKEN_RE.search(text) if owner else None
+    if dtok:  # староста прислал токен Discord-бота — подключаемся сами
+        try:
+            await m.delete()  # токен не должен висеть в чате
+        except Exception:
+            pass
+        token = dtok.group(0)
+        secret_set("discord_token", token)
+        dirty["v"] = True
+        try:
+            app_id = base64.b64decode(token.split(".")[0] + "==").decode()
+        except Exception:
+            app_id = ""
+        ok = await lessons.restart()
+        invite = (f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot&permissions=1024" if app_id.isdigit() else "")
+        await m.answer(("токен приняла и удалила из чата. подключаюсь к Discord…" if ok else "токен сохранила, но Discord не поднялся — проверь токен")
+                       + (f"\n\nдобавь меня на сервер: {invite}" if invite else "")
+                       + "\nпреподу на сервере дай роль «Преподаватель» — когда он зайдёт в голосовой, позову онлайн-учеников")
+        return
     if owner and link:  # староста скинул или переслал ссылку на онлайн-пару
         n = await set_lesson(link.group(0), text)
         await m.answer(f"ссылку на пару сохранила, разослала тем, кто сегодня онлайн: {n}. остальным дам, если попросят")

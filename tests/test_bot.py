@@ -1044,6 +1044,19 @@ async def t_ask_who():
     assert B.setting(0, "fio")["21"] == "Петров Пётр"
 
 
+async def t_discord_token_dm():
+    import lessons as L
+    from unittest.mock import AsyncMock, patch as P
+    fake = ".".join(["MTIzNDU2Nzg5MDEyMzQ1Njc4OQ", "G" + "abcde", "x" * 38])  # выдуманный, по частям — чтобы не ловил сканер секретов
+    with P.object(L, "restart", AsyncMock(return_value=True)):
+        n = len(PROMPTS)
+        await feed(message=msg(fake, user=OWNER, chat=OWNER, name="Староста"))
+        assert len(PROMPTS) == n, "токен не уходит модели"
+    assert B.secret_get("discord_token") == fake and fake not in str(B.setting(0, "secret:discord_token"))
+    assert S.of("DeleteMessage"), "сообщение с токеном удалено"
+    assert "client_id=123456789012345678" in S.of("SendMessage")[-1].text
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0

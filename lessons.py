@@ -52,10 +52,27 @@ async def on_voice(member, before, after):
         log.warning("уведомление об уроке не ушло: %s", e)
 
 
-def start():
-    """Поднять Discord-клиента рядом с Telegram-ботом (если задан токен)."""
+def token() -> str:
+    return TOKEN or (C.secret_get("discord_token") if C else "")
+
+
+async def restart() -> bool:
+    """Староста прислал новый токен — переподключаемся без перезапуска бота."""
     global client
-    if not TOKEN:
+    if client is not None:
+        try:
+            await client.close()
+        except Exception:
+            pass
+        client = None
+    return start() is not None
+
+
+def start():
+    """Поднять Discord-клиента рядом с Telegram-ботом (если задан токен — в env или присланный старостой)."""
+    global client
+    tok = token()
+    if not tok:
         return None
     import discord
     intents = discord.Intents.none()
@@ -67,6 +84,16 @@ def start():
     @client.event
     async def on_ready():
         log.info("Discord: вошёл как %s, серверов: %d, канал урока: %s", client.user, len(client.guilds), CHANNEL or "любой")
+        mark = f"{client.user.id}:{len(client.guilds)}"
+        if C.setting(0, "discord_announced") == mark:  # не пишем старосте на каждой пересменке
+            return
+        C.set_setting(0, "discord_announced", mark)
+        for o in C.OWNER_IDS:
+            try:
+                names = ", ".join(g.name for g in client.guilds) or "пока ни на одном — добавь по ссылке"
+                await C.bot.send_message(o, f"Discord: подключилась как {client.user}. серверы: {names}")
+            except Exception:
+                pass
 
     @client.event
     async def on_voice_state_update(member, before, after):
@@ -74,7 +101,7 @@ def start():
 
     async def run():
         try:
-            await client.start(TOKEN)
+            await client.start(tok)
         except Exception as e:  # Discord не должен ронять Telegram-бота
             log.warning("Discord не поднялся: %s", e)
 
