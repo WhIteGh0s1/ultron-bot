@@ -89,7 +89,7 @@ def rich_buttons(k: InlineKeyboardMarkup) -> str:
 _HASH: dict[str, str] = {}
 
 
-ANIM = {"ok": os.getenv("MENU_ANIM", "1") != "0"}  # живые баннеры (mp4) в rich-карточке; откат на png, если Telegram не принял
+ANIM = {"ok": os.getenv("MENU_ANIM", "0") == "1"}  # живые баннеры (mp4) в rich-карточке; откат на png, если Telegram не принял
 
 
 def anim_on(key: str) -> bool:

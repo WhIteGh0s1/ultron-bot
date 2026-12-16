@@ -1010,7 +1010,7 @@ async def t_menu_photo_default():
 
 async def t_menu_anim_fallback():
     from aiogram.exceptions import TelegramBadRequest as TBR
-    if not (M.BANNERS / "home.mp4").exists():
+    if not (M.BANNERS / "home.mp4").exists():  # живые баннеры выключены по умолчанию и не лежат в репозитории
         return
     M.RICH["ok"], M.ANIM["ok"] = True, True
     real = S.make_request
