@@ -2324,6 +2324,14 @@ async def main():
         if me.first_name != BOT_TITLE:
             await bot.set_my_name(BOT_TITLE)
         await bot.set_my_short_description(f"{BOT_TITLE} — умный ассистент от Ghostlink")
+        await bot.set_my_description(  # экран пустого чата до «Старт» (картинка/анимация над ним — только через @BotFather)
+            "Привет! Я Вега — умная помощница старосты от Ghostlink.\n\n"
+            "Что умею:\n"
+            "• перекличка перед парами и ссылки на онлайн-уроки\n"
+            "• ищу в интернете, понимаю фото, файлы и голосовые\n"
+            "• делаю документы: заявления, таблицы, PDF\n"
+            "• напоминания и ответы на вопросы группы\n\n"
+            "Жми «Старт» 👇")
     except Exception as e:
         log.info("имя/описание не обновил: %s", e)
     if not me.can_read_all_group_messages:

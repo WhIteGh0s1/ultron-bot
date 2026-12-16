@@ -13,7 +13,8 @@ from pathlib import Path
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.methods import EditMessageText
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAnimation,
+                           InputMediaPhoto,
                            InputRichMessage, InputRichMessageMedia, Message)
 
 log = logging.getLogger("ultron.menu")
@@ -88,25 +89,51 @@ def rich_buttons(k: InlineKeyboardMarkup) -> str:
 _HASH: dict[str, str] = {}
 
 
-def bkey(key: str) -> str:
+ANIM = {"ok": os.getenv("MENU_ANIM", "1") != "0"}  # живые баннеры (mp4) в rich-карточке; откат на png, если Telegram не принял
+
+
+def anim_on(key: str) -> bool:
+    return ANIM["ok"] and (BANNERS / f"{key}.mp4").exists()
+
+
+def bkey(key: str, ext: str = "png") -> str:
     """Ключ кеша file_id: меняется, когда баннер перерисован."""
-    if key not in _HASH:
+    if (key, ext) not in _HASH:
         import hashlib
-        _HASH[key] = hashlib.md5((BANNERS / f"{key}.png").read_bytes()).hexdigest()[:10]
-    return f"banner:{key}:{_HASH[key]}"
+        _HASH[(key, ext)] = hashlib.md5((BANNERS / f"{key}.{ext}").read_bytes()).hexdigest()[:10]
+    return f"banner:{key}:{ext}:{_HASH[(key, ext)]}" if ext != "png" else f"banner:{key}:{_HASH[(key, ext)]}"
 
 
 def photo(key: str):
     return C.setting(0, bkey(key)) or FSInputFile(BANNERS / f"{key}.png")
 
 
-def cache_photo(key: str, sent) -> None:
+def video(key: str):
+    return C.setting(0, bkey(key, "mp4")) or FSInputFile(BANNERS / f"{key}.mp4", filename=f"{key}.mp4")
+
+
+def _file_id(obj, mime: str | None) -> str | None:
+    """file_id нужного файла из ответа Telegram (для видео — не превью-картинка)."""
+    if isinstance(obj, dict):
+        if "file_id" in obj and (mime is None or obj.get("mime_type") == mime):
+            return obj["file_id"]
+        for v in obj.values():
+            if (r := _file_id(v, mime)):
+                return r
+    elif isinstance(obj, list):
+        for v in reversed(obj):  # у фото последний — самый большой размер
+            if (r := _file_id(v, mime)):
+                return r
+    return None
+
+
+def cache_photo(key: str, sent, ext: str = "png") -> None:
     """Запомнить file_id баннера из ответа Telegram, чтобы не грузить файл каждый раз."""
-    if C.setting(0, bkey(key)) or not isinstance(sent, Message):
+    if C.setting(0, bkey(key, ext)) or not isinstance(sent, Message):
         return
-    ids = re.findall(r"'file_id': '([^']+)'", str(sent.model_dump(exclude_none=True)))
-    if ids:
-        C.set_setting(0, bkey(key), ids[-1])
+    fid = _file_id(sent.model_dump(exclude_none=True), "video/mp4" if ext == "mp4" else None)
+    if fid:
+        C.set_setting(0, bkey(key, ext), fid)
 
 
 def classic(h: str) -> str:
@@ -125,16 +152,19 @@ def classic(h: str) -> str:
 def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> InputRichMessage | None:
     if not RICH["ok"] or style not in ("richbuttons", "rich"):
         return None
-    content = f'<figure><img src="tg://photo?id={key}"/></figure>' + body
+    anim = anim_on(key)
+    content = (f'<figure><video src="tg://video?id={key}"/></figure>' if anim
+               else f'<figure><img src="tg://photo?id={key}"/></figure>') + body
     if style == "richbuttons":
         content += rich_buttons(k)
     # Лимиты относятся к тексту и блокам, включая строки таблиц. Для длинного экрана
     # используем фото локально, остальные разделы по-прежнему открываются в rich.
-    blocks = re.findall(r"<(?:img|p|h[1-6]|table|tr|details|blockquote|footer|tg-button-row)\b", content)
+    blocks = re.findall(r"<(?:img|video|p|h[1-6]|table|tr|details|blockquote|footer|tg-button-row)\b", content)
     if len(blocks) > 500 or len(html.unescape(re.sub(r"<[^>]+>", "", content))) > 32768:
         return None
     return InputRichMessage(html=content, skip_entity_detection=True,
-                            media=[InputRichMessageMedia(id=key, media=InputMediaPhoto(media=photo(key)))])
+                            media=[InputRichMessageMedia(id=key, media=InputMediaAnimation(media=video(key)) if anim
+                                                         else InputMediaPhoto(media=photo(key)))])
 
 
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
@@ -153,6 +183,11 @@ async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, messa
             text = e.message.lower()
             if "not modified" in text:
                 return
+            if anim_on(key) and re.search(r"video|animation|media|document|file", text):
+                log.warning("живой баннер не принят (%s) — дальше картинки", e)
+                ANIM["ok"] = False
+                await show(chat_id, key, body, k, message_id)
+                return
             no_method = "unknown method" in text or "method not found" in text
             no_rich = "rich" in text and (style == "rich" or "unsupported" in text or "not supported" in text)
             bad_buttons = style == "richbuttons" and ("button" in text or re.search(r"(unknown|unsupported) (start )?tag", text))
@@ -170,7 +205,7 @@ async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, messa
             else:
                 raise
         else:
-            cache_photo(key, sent)
+            cache_photo(key, sent, "mp4" if anim_on(key) else "png")
             return
     # как у Ghostlink: фото + подпись (на главной — только баннер, без текста)
     cap = None if key == "home" else (classic(body) or None)

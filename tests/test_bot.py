@@ -384,7 +384,8 @@ def menu_card(method, key):
     assert rich.skip_entity_detection and len(rich.media) == 1 and rich.media[0].id == key
     card = html.fragment_fromstring(rich.html, create_parent="div")
     img = card[0][0] if card[0].tag == "figure" else card[0]
-    assert img.tag == "img" and img.get("src") == f"tg://photo?id={key}"
+    assert (img.tag, img.get("src")) in (("img", f"tg://photo?id={key}"), ("video", f"tg://video?id={key}")), (img.tag, img.get("src"))
+    assert (img.tag == "video") == (type(rich.media[0].media).__name__ == "InputMediaAnimation")
     assert card[-1].tag == "tg-button-row" and card[-1].get("align") is None, "кнопки растянуты (без align)"
     return card
 
@@ -1005,6 +1006,28 @@ async def t_menu_photo_default():
         assert all(t[0].isalnum() for t in texts)
     finally:
         os.environ["MENU_STYLE"] = old
+
+
+async def t_menu_anim_fallback():
+    from aiogram.exceptions import TelegramBadRequest as TBR
+    if not (M.BANNERS / "home.mp4").exists():
+        return
+    M.RICH["ok"], M.ANIM["ok"] = True, True
+    real = S.make_request
+    calls = {"n": 0}
+    async def reject_video(bot, method, timeout=None):
+        if type(method).__name__ == "SendRichMessage" and "tg://video" in method.rich_message.html and not calls["n"]:
+            calls["n"] += 1
+            raise TBR(method=method, message="Bad Request: VIDEO_CONTENT_TYPE_INVALID")
+        return await real(bot, method, timeout)
+    S.make_request = reject_video
+    try:
+        await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
+        last = S.of("SendRichMessage")[-1].rich_message.html
+        assert not M.ANIM["ok"] and "tg://photo?id=home" in last, last[:80]
+    finally:
+        S.make_request = real
+        M.ANIM["ok"] = True
 
 
 async def main():
