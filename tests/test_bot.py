@@ -654,7 +654,7 @@ async def t_memory_roundtrip():
     try:
         B.import_memory()
         assert fresh.execute("SELECT count(*) FROM messages").fetchone()[0] == total
-        for t in ("rules", "notes", "settings", "people", "reminders"):  # и всё состояние тоже
+        for t in ("rules", "notes", "settings", "people", "reminders", "members"):  # и всё состояние тоже
             a = old.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
             assert a and fresh.execute(f"SELECT count(*) FROM {t}").fetchone()[0] == a, t
     finally:
@@ -1584,6 +1584,149 @@ async def t_group_chat_membership():
         assert chat.id not in B.group_chats()
     await B.joined(SimpleNamespace(chat=chat, new_chat_member=SimpleNamespace(status="left")))
     assert chat.id not in B.group_chats()
+
+
+ROSTER_CHAT = -10087001
+
+
+async def member_update(uid, status, old="left", bot=False):
+    user = BOT_USER.model_dump() if bot else dict(id=uid, first_name="Тихон", username="silent", is_bot=False)
+    event = {"chat": msg(chat=ROSTER_CHAT)["chat"], "from": msg(user=OWNER)["from"], "date": int(time.time()),
+             "old_chat_member": dict(user=user, status=old),
+             "new_chat_member": dict(user=user, status=status, until_date=0)}
+    await feed(**{"my_chat_member" if bot else "chat_member": event})
+
+
+@isolated_db
+async def t_roster_membership():
+    assert {"chat_member", "my_chat_member"} <= set(B.dp.resolve_used_update_types())
+    assert "members" in B.STATE_TABLES
+    with patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT):
+        await member_update(BOT_USER.id, "member", bot=True)
+        await member_update(7001, "member")
+        assert B.group_people() == [(7001, "Тихон")]
+        assert B.unknown_fio() == [(7001, "Тихон", "silent")]
+        await B.ask_who(force=True)
+        assert "@silent" in S.of("SendMessage")[-1].text
+        assert "Тихон - неизвестно" in B.absence_report()
+        B.mark(7001, "no", "болеет")
+        for status in ("left", "kicked"):
+            await member_update(7001, status, "member")
+            assert not B.group_people() and not B.unknown_fio() and "болеет" not in B.absence_report()
+            await member_update(7001, "member")
+        await member_update(BOT_USER.id, "left", "member", bot=True)
+        assert B.db.execute("SELECT status FROM members WHERE chat_id=? AND user_id=?",
+                            (ROSTER_CHAT, BOT_USER.id)).fetchone() == ("left",)
+
+
+@isolated_db
+async def t_roster_actions():
+    with patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT):
+        await member_update(7002, "member")
+        bulk = [{"type": "roster_add", "name": f"Студент {i}"} for i in range(12)]
+        SCRIPT.append(bulk + [{"type": "roster_add", "name": "Панов Тихон", "username": "@Silent"}])
+        await feed(message=msg("добавь в список\n" + "\n".join(a["name"] for a in bulk), user=OWNER, chat=OWNER))
+        assert len(B.group_people()) == 13 and not B.unknown_fio()
+        assert B.setting(0, "fio")["7002"] == "Панов Тихон"
+        assert "Панов Тихон - неизвестно" in B.absence_report()
+        assert B.roster_add("Студент 1") < 0 and len(B.group_people()) == 13
+        SCRIPT.append([{"type": "roster_remove", "user_id": 7002}, {"type": "roster_remove", "name": "Студент 1"}])
+        await feed(message=msg("вега убери из списка", user=OWNER))
+        assert len(B.group_people()) == 11 and "Панов" not in B.absence_report()
+        assert "Студент 1 - " not in B.absence_report()
+        assert not await B.tag_all(ROSTER_CHAT, "")
+        assert B.roster_add("Панов Тихон", "@silent") == 7002
+
+
+@isolated_db
+async def t_roster_owner_only():
+    with patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT), patch.object(B, "is_admin", AsyncMock(return_value=True)):
+        uid = B.roster_add("Секрет ФИО")
+        n = len(S.of("SendMessage"))
+        await feed(message=msg("/roster", user=11))
+        SCRIPT.append([{"type": "roster_add", "name": "Чужой"}, {"type": "roster_remove", "user_id": uid},
+                       {"type": "roster_show"}])
+        await feed(message=msg("вега кто в группе", user=11))
+        assert "Состав группы" not in PROMPTS[-1] and len(S.of("SendMessage")) == n
+        assert B.group_people() == [(uid, "Секрет ФИО")]
+        await member_update(7003, "member")
+        await feed(message=msg("/roster", user=OWNER))
+        sent = S.of("SendMessage")[-1]
+        assert sent.chat_id == OWNER and "без Telegram" in sent.text and "без Start" in sent.text
+        await feed(message=msg("/start", user=7003, chat=7003))
+        SCRIPT.append([{"type": "roster_show"}])
+        await feed(message=msg("кто в группе", user=OWNER, chat=OWNER))
+        assert "@silent" in S.of("SendMessage")[-1].text and "без Start" not in S.of("SendMessage")[-1].text
+
+
+@isolated_db
+async def t_roster_export_import():
+    from tools import export_members
+    async def dialogs():
+        yield SimpleNamespace(id=ROSTER_CHAT, is_group=True, entity=SimpleNamespace(participants_count=3))
+
+    async def participants(chat):
+        for uid, nick, bot in [(7101, "alex", False), (7102, None, False), (7103, "other_bot", True)]:
+            yield SimpleNamespace(id=uid, first_name="Алексей", last_name=str(uid), username=nick, bot=bot)
+
+    client = SimpleNamespace(iter_dialogs=dialogs, iter_participants=participants)
+    with patch.object(export_members, "HERE", TMP), patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT):
+        await export_members.export(client, ROSTER_CHAT)
+        raw = (TMP / "members.json").read_bytes()
+        doc = {"file_id": "members", "file_unique_id": "m", "file_name": "members.json"}
+        B.roster_add("Алексеев Алексей", "@alex")
+        with patch.object(B.bot, "download", AsyncMock(side_effect=lambda _: io.BytesIO(raw))) as download:
+            n = len(PROMPTS)
+            await feed(message=dict(msg(user=21, chat=21), document=doc))
+            download.assert_not_awaited()
+            for new in (2, 0):
+                await feed(message=dict(msg(user=OWNER, chat=OWNER), document=doc))
+                assert S.of("SendMessage")[-1].text == f"импортировала 2 человек, новых {new}"
+            assert len(PROMPTS) == n
+        assert B.group_people() == [(7101, "Алексей 7101"), (7102, "Алексей 7102")]
+        assert B.unknown_fio() == [(7102, "Алексей 7102", None)]
+        assert B.db.execute("SELECT fio,source FROM members WHERE user_id=7101").fetchone() == ("Алексеев Алексей", "import")
+        assert "Алексеев Алексей" in B.absence_report() and "7103" not in B.absence_report()
+        for invalid in (b'{', b'[{"id":7104},{}]', b'{"chat_id":-2,"members":[{"id":7105}]}'):
+            with patch.object(B.bot, "download", AsyncMock(return_value=io.BytesIO(invalid))):
+                await feed(message=dict(msg(user=OWNER, chat=OWNER), document=doc))
+                assert "проверь" in S.of("SendMessage")[-1].text
+        assert len(B.group_people()) == 2
+        await member_update(7102, "left", "member")
+        B.import_members(raw)
+        assert 7102 not in dict(B.group_people()), "старая выгрузка вернула вышедшего участника"
+
+
+@isolated_db
+async def t_roster_admins_prompt():
+    admin = SimpleNamespace(status="creator", user=User(id=7201, is_bot=False, first_name="Игорь", username="igor"))
+    with patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT), patch.object(B.bot, "get_chat_member_count", AsyncMock(return_value=7)), \
+            patch.object(B.bot, "get_chat_administrators", AsyncMock(return_value=[admin])):
+        await B.refresh_roster()
+        assert B.setting(ROSTER_CHAT, "total") == 7
+        B.set_fio(7201, "Иванов Игорь")
+        await member_update(7202, "member")
+        for cid in (OWNER, GROUP):
+            await feed(message=msg("вега состав группы", user=OWNER, chat=cid))
+            assert "Состав группы: всего 7 по Telegram" in PROMPTS[-1]
+            assert "Игорь @igor — Иванов Игорь" in PROMPTS[-1] and "Тихон @silent — ?" in PROMPTS[-1]
+            assert "в списке 2, из них без ФИО 1, не знаю ещё 5 человек" in PROMPTS[-1]
+
+
+@isolated_db
+async def t_roster_migration():
+    with patch.object(B, "HOME_CHAT_ID", ROSTER_CHAT):
+        B.db.executemany("INSERT INTO messages(chat_id,msg_id,user_id,name,date) VALUES(?,?,?,?,?)",
+                         [(ROSTER_CHAT, uid, uid, "Бывший" if uid == 7301 else "Маша", int(time.time()))
+                          for uid in (7301, 7302)])
+        await member_update(7301, "left", "member")
+        B.set_setting(0, "fio", {"7302": "Попова Мария"})
+        B.seed_members()
+        assert B.group_people() == [(7302, "Маша")]
+        assert "Попова Мария" in B.absence_report()
+        B.roster_remove("Попова Мария")
+        B.seed_members()
+        assert not B.group_people()
 
 
 async def t_menu_stale_banner():

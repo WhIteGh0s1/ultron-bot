@@ -6,3 +6,5 @@ memory/
 __pycache__/
 *.log
 assets/fonts/
+tools/.tg_session*
+tools/members.json
