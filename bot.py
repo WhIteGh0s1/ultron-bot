@@ -23,8 +23,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import (FSInputFile, BufferedInputFile, CallbackQuery, ChatPermissions, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message, Poll, PollAnswer, ReactionTypeEmoji, ReplyParameters)
+from aiogram.types import (FSInputFile, BufferedInputFile, CallbackQuery, ChatPermissions,
+                           Message, Poll, PollAnswer, ReactionTypeEmoji, ReplyParameters)
 from openai import AsyncOpenAI
 
 import fun
@@ -193,6 +193,8 @@ def setting(chat_id: int, key: str, default=None):
 
 def set_setting(chat_id: int, key: str, value, *, commit: bool = True):
     db.execute("INSERT OR REPLACE INTO settings VALUES(?,?,?)", (chat_id, key, json.dumps(value, ensure_ascii=False)))
+    if key != "last_sync":
+        dirty["v"] = True
     if commit:
         db.commit()
 
@@ -378,6 +380,8 @@ def history(chat_id: int, me_id: int, limit: int | None = None) -> tuple[str, se
                       "WHERE chat_id=? ORDER BY msg_id DESC LIMIT ?", (chat_id, limit or HISTORY)).fetchall()
     out, users = [], set()
     for mid, uid, name, un, text, rt, d in reversed(rows):
+        if ATT_REPORT.search(text or "") or (chat_id < 0 and ATT_WORDS.search(text or "")):
+            continue
         users.add(uid)
         who = "ТЫ (бот)" if uid == me_id else f"{name}{' @' + un if un else ''} [id {uid}]"
         ts = datetime.fromtimestamp(d).strftime("%d.%m %H:%M")
@@ -397,7 +401,7 @@ def people_block(user_ids: set[int]) -> str:
     for uid, name, un, facts, cnt in rows:
         if uid == ME["id"]:
             continue
-        f = "; ".join(json.loads(facts or "[]")[-8:])
+        f = "; ".join(t for t in json.loads(facts or "[]")[-8:] if not ATT_REPORT.search(t) and not ATT_WORDS.search(t))
         role = " — ВЛАДЕЛЕЦ, староста" if uid in OWNER_IDS else ""
         lines.append(f"- {name}{' @' + un if un else ''} [id {uid}]{role}, сообщений: {cnt}{'. Факты: ' + f if f else ''}")
     return "Люди:\n" + "\n".join(lines) + "\n" if lines else ""
@@ -407,15 +411,12 @@ def notes(chat_id: int) -> list[tuple[int, str]]:
     return db.execute("SELECT id,text FROM notes WHERE chat_id=? ORDER BY id", (chat_id,)).fetchall()
 
 
-def style_of(user_id: int) -> tuple[str, str]:
+def style_of(user_id: int, cid: int) -> tuple[str, str]:
     """Имя и реальные сообщения человека — образец манеры для режима копирования."""
-    rows = db.execute("SELECT name,text FROM messages WHERE user_id=? AND length(text)>3 AND text NOT LIKE '[%' "
-                      "ORDER BY date DESC LIMIT 60", (user_id,)).fetchall()
+    rows = db.execute("SELECT name,text FROM messages WHERE user_id=? AND chat_id=? AND length(text)>3 AND text NOT LIKE '[%' "
+                      "ORDER BY date DESC LIMIT 60", (user_id, cid)).fetchall()
     name = rows[0][0] if rows else "владелец"
-    samples = "\n".join(t[:300] for _, t in rows)
-    seed = MEM / "owner_style.txt"  # образец манеры старосты лежит в приватном репозитории памяти
-    if user_id in OWNER_IDS and len(rows) < 15 and seed.exists():
-        samples = seed.read_text(encoding="utf-8") + "\n" + samples
+    samples = "\n".join(t[:300] for _, t in rows if not ATT_REPORT.search(t) and not ATT_WORDS.search(t))
     return name, samples
 
 
@@ -827,7 +828,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - пишешь старосте отчёты, объявления, списки отсутствующих, сообщения куратору/преподу, служебки; длинный документ — действием document (Word), короткое — текстом
 - делаешь опросы (кто придёт, кто сдал), напоминания (remind), закрепы объявлений
 - перекличка: по просьбе старосты пишешь КАЖДОМУ в личку «будешь сегодня?» с кнопками (roll_call), собираешь ответы (attendance), даёшь сводку (attendance_report)
-- отчёт старостам колледжа (send_report) — в формате «РПО-25/1 / Отсутствующие за ДД.ММ: / Фамилия Имя - причина»; кто не написал — «неизвестно». Строится сам из отметок attendance
+- чужие отметки, причины, списки и количество ответивших конфиденциальны. Не угадывай их из истории, не вставляй в ответы, пересылки или документы. Для запроса итогов верни только attendance_report или send_report. Бот сам проверит доступ и ответит лично. Управление доступом только через /access.
 - человек в чате или в личке пишет, что опоздает, не придёт, болеет, подключится онлайн — это attendance (note — причина коротко: «болеет», «опоздает на 1 пару», «пришёл ко 2 паре»)
 - онлайн-пары идут в Discord (голосовой канал урока): когда препод заходит или включает демонстрацию, ты САМ пишешь онлайн-ученикам «урок начался» со ссылкой. Онлайн-ученики — кто сегодня отметился «онлайн» и кто учится онлайн всегда (always_online). Запасной вариант — ссылка Jitsi (meet.jit.si) от старосты (lesson_link)
 - в ЛИЧКЕ ты говоришь с одним человеком из группы: тот же характер, но по делу. Сказал, будет ли сегодня, — attendance. Просит ссылку на пару — дай из блока «Онлайн-пара», нет её — скажи, что староста ещё не скинул и ты пришлёшь, как появится
@@ -877,8 +878,8 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"news","query":"..."} — свежие новости
 - {"type":"fetch","url":"..."} — прочитать публичную веб-страницу
 - {"type":"inspect","message_id":N} — посмотреть фото или прочитать файл из недавних вложений
-- {"type":"roll_call","question":"..."} — ПЕРЕКЛИЧКА. Староста просит «сделай рассылку всем», «разошли всем», «спроси всех», «узнай кто будет/придёт», «кто сегодня будет на парах» (текстом или голосовым) — это ВСЕГДА roll_call, сразу, без уточнений. Перекличка: каждому из группы в личку вопрос (по умолчанию «будешь сегодня на парах?») с кнопками буду/онлайн/опоздаю/не буду. По просьбе старосты
-- {"type":"lesson_link","url":"https://meet.jit.si/...","title":"какая пара"} — староста дал ссылку на онлайн-пару: сохранить и разослать в личку тем, кто сегодня онлайн. По просьбе старосты
+- {"type":"roll_call"} — староста явно просит начать перекличку или спросить всех. Всем в личку уходит один вопрос с четырьмя кнопками. Запрос текущих ответов не запускает рассылку.
+- {"type":"lesson_link","url":"...","title":"..."} — староста прислал ссылку на онлайн-пару. Сохрани и разошли тем, кто онлайн.
 - {"type":"attendance","status":"yes|online|late|no","note":"причина, коротко"} — автор сообщения сам сказал, будет ли сегодня (yes — приду, online — подключусь онлайн, late — опоздаю, no — не будет)
 - {"type":"attendance_report"} — сводка переклички за сегодня
 - {"type":"always_online","user_id":N,"on":true} — человек учится онлайн всегда (ему каждый урок приходит уведомление), on:false — убрать. По просьбе старосты
@@ -887,8 +888,7 @@ SYSTEM = """Ты — {NAME}. Живёшь в групповом чате уче�
 - {"type":"roster_add","name":"Фамилия Имя","username":"@ник"} — «добавь в список …». Если ника нет, передай пустую строку. На список ФИО столбиком верни отдельный roster_add на КАЖДУЮ строку. Не угадывай ники.
 - {"type":"roster_remove","user_id":N} или {"type":"roster_remove","name":"Фамилия Имя"} — «убери … из списка», без исключения из чата. При совпадениях уточни, кого именно. Подтверждение roster_* придёт автоматически.
 - {"type":"set_fio","user_id":N,"fio":"Фамилия Имя"} — как человек записан в журнале (для отчёта старостам). Когда староста уточняет ФИО по нику, имени или номеру из блока «Люди без ФИО» (номер = порядок в этом списке, с 1). Несколько людей — несколько set_fio, потом коротко «записала».
-- {"type":"report_here"} — староста просит слать отчёты об отсутствующих в ЭТОТ чат (чат старост колледжа). По просьбе старосты
-- {"type":"send_report","extra":"доп. строки «Фамилия Имя - причина» от старосты, если назвал"} — отправить отчёт об отсутствующих за сегодня в чат старост колледжа. По просьбе старосты
+- {"type":"send_report"} — запрос отчёта об отсутствующих. Только в личку запросившего после проверки доступа.
 - {"type":"report_schedule","time":"09:00"} / {"type":"report_schedule","time":null} — слать отчёт автоматически по будням в это время / выключить. По просьбе старосты
 - {"type":"roll_schedule","time":"07:30"} / {"type":"roll_schedule","time":null} — авто-перекличка по будням (пн–сб) в это время / выключить. По просьбе старосты
 - {"type":"quiet","night":"23:00-07:00","weekends":true} / {"type":"quiet","off":true} — режим тишины: ночью и в выходные сама не пишешь (перекличка, отчёты, вклинивания), отвечаешь только на обращения. По просьбе старосты
@@ -918,14 +918,14 @@ async def think(prompt: str, model: str | None = None) -> list[dict]:
                 m = re.search(r"\{.*\}", raw, re.S)
                 data = json.loads(m.group(0)) if m else None
                 if data is None:
-                    log.warning("%s: не JSON: %r", mdl, raw[:200])
+                    log.warning("%s вернула не JSON", mdl)
                     continue
                 acts = data.get("actions", [data] if "type" in data else [])
                 return [a for a in acts if isinstance(a, dict)]
             except json.JSONDecodeError:
-                log.warning("%s: битый JSON: %r", mdl, raw[:200])
+                log.warning("%s вернула битый JSON", mdl)
             except Exception as e:
-                log.warning("%s: ошибка: %s", mdl, str(e)[:200])
+                log.warning("%s: ошибка: %s", mdl, type(e).__name__)
                 break  # к следующей модели
     return []
 
@@ -1153,7 +1153,7 @@ async def reminder_loop():
 ATT = {"yes": "✅ буду", "online": "💻 онлайн", "late": "⏰ опоздаю", "no": "❌ не буду"}
 LINK_RE = re.compile(r"(?:https?://)?(?:discord\.gg|discord\.com/(?:invite|channels)|meet\.jit\.si|[\w.-]*jitsi[\w.-]*\.\w+|telemost\.yandex\.ru|meet\.google\.com|"
                      r"[\w.-]*zoom\.us|[\w.-]*sferum\.ru)/[^\s<>\"']+", re.I)
-DM_ACTS = {"reply", "send", "sticker", "react", "attendance", "attendance_report", "document", "remind",
+DM_ACTS = {"reply", "send", "sticker", "react", "attendance", "attendance_report", "send_report", "document", "remind",
            "meme", "dice", "sound", "pic", "ignore", "poll_results", "models"}
 
 
@@ -1161,9 +1161,83 @@ def today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def att_kb() -> InlineKeyboardMarkup:
-    b = lambda k: InlineKeyboardButton(text=ATT[k], callback_data=f"att:{k}:{today()}")
-    return InlineKeyboardMarkup(inline_keyboard=[[b("yes"), b("online")], [b("late"), b("no")]])
+def own_mark(uid: int, day: str) -> str | None:
+    row = db.execute("SELECT status FROM attendance WHERE day=? AND user_id=?", (day, uid)).fetchone()
+    return row[0] if row else None
+
+
+# Сводки никогда не попадают в say(), историю, документы или общий чат.
+ATT_QUERY = re.compile(
+    r"\bкто(?:\s+(?:из (?:нас|группы|ребят)|сегодня|ещ[ёе]|как|уже|точно|не|там|у нас)){0,5}\s+"
+    r"(?:будет(?!\s+(?:делать|вести|писать|отвечать|сдавать))|прид[её]т|ид[её]т на пары|на парах|"
+    r"онлайн|опозд\w*|отмети\w*|отсутств\w*|ответил на перекличку|прогул\w*)\b|"
+    r"\bкого (?:сегодня )?не будет\b|(?:список|сводк\w*|итог\w*|результат\w*|отч[её]т)\s+(?:по |о |об )?"
+    r"(?:переклич\w*|посещаемост\w*|отсутств\w*|присутств\w*|опоздавш\w*|отмет\w*)|"
+    r"(?:покажи|пришли|скинь|дай)\s+(?:все |чужие )?(?:отметки|посещаемость|отсутствующих)", re.I)
+ATT_REPORT = re.compile(r"перекличка \d\d\.\d\d|отсутствующие за \d\d\.\d\d|"
+                        r"(?:молчат|опоздаю|онлайн|буду)\s+—\s+\d+:|спросила в личке:\s*\d", re.I)
+
+
+def att_readers() -> set[int]:
+    """Допуск привязан к числовому Telegram ID и к основной группе."""
+    home = home_chat()
+    if not home or not allowed(home):
+        return set()
+    return {int(i) for i in setting(home, "att_readers", {}) if i.isdecimal() and int(i) > 0}
+
+
+async def att_member(uid: int):
+    home = home_chat()
+    if not home or not allowed(home) or uid <= 0:
+        return None
+    try:
+        member = await bot.get_chat_member(home, uid)
+    except Exception as exc:
+        log.info("Не удалось проверить доступ к сводке (%s)", type(exc).__name__)
+        return None
+    if (member.user.id == uid and not member.user.is_bot and
+            (member.status in ACTIVE_MEMBERS or member.status == "restricted" and member.is_member)):
+        return member.user
+    return None
+
+
+async def att_private(uid: int, text: str) -> bool:
+    if uid <= 0 or (uid not in OWNER_IDS and (uid not in att_readers() or not await att_member(uid))):
+        return False
+    try:
+        for part in chunks(text):
+            # После любого await допуск уже мог быть отозван.
+            if uid not in OWNER_IDS and uid not in att_readers():
+                return False
+            await bot.send_message(uid, part, parse_mode=None, protect_content=True)
+        return True
+    except Exception as exc:
+        log.info("Не удалось доставить личную сводку (%s)", type(exc).__name__)
+        return False
+
+
+async def att_broadcast(text: str) -> bool:
+    sent = False
+    for uid in sorted(OWNER_IDS | att_readers()):
+        if await att_private(uid, text):
+            sent = True
+    return sent
+
+
+async def request_report(m: Message, *, absences=False):
+    if not m.from_user or m.from_user.is_bot or m.forward_origin or m.sender_chat or m.via_bot:
+        return
+    uid = m.from_user.id
+    private = m.chat.type == ChatType.PRIVATE and m.chat.id == uid
+    if not private and (m.chat.id != home_chat() or not allowed(m.chat.id)):
+        return
+    if uid not in OWNER_IDS and uid not in att_readers():
+        if private:
+            await m.answer("Сводка закрыта. Свою отметку можно посмотреть и изменить через /checkin.")
+        return
+    ok = await att_private(uid, absence_report() if absences else att_summary())
+    if not ok and private:
+        await m.answer("Не смогла выдать сводку. Проверь доступ к группе и попробуй позже.")
 
 
 def register_dm(u) -> bool:
@@ -1397,20 +1471,22 @@ async def show_roster(m: Message):
 
 async def is_member(uid: int) -> bool:
     """Свой — есть в составе группы или Telegram подтвердил участие."""
-    if any(allowed(cid) for cid, in db.execute("SELECT chat_id FROM members WHERE user_id=? AND status IN (?,?,?)",
-                                               (uid, *ACTIVE_MEMBERS))):
+    home = home_chat()
+    if not home or not allowed(home):
+        return False
+    if db.execute("SELECT 1 FROM members WHERE chat_id=? AND user_id=? AND status IN (?,?,?)",
+                  (home, uid, *ACTIVE_MEMBERS)).fetchone():
         return True
-    for cid in ALLOWED_CHATS | ({HOME_CHAT_ID} if HOME_CHAT_ID else set()):
-        try:
-            entry = await bot.get_chat_member(cid, uid)
-            if entry.status in ACTIVE_MEMBERS or (entry.status == "restricted" and entry.is_member):
-                u = entry.user
-                with db:
-                    save_member(cid, uid, u.full_name, u.username,
-                                "member" if entry.status == "restricted" else entry.status, "check")
-                return True
-        except Exception:
-            pass
+    try:
+        entry = await bot.get_chat_member(home, uid)
+        if entry.status in ACTIVE_MEMBERS or (entry.status == "restricted" and entry.is_member):
+            u = entry.user
+            with db:
+                save_member(home, uid, u.full_name, u.username,
+                            "member" if entry.status == "restricted" else entry.status, "check")
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -1483,27 +1559,28 @@ async def set_lesson(url: str, title: str = "") -> int:
     return n
 
 
-async def roll_call(question: str | None = None) -> tuple[int, list[str]]:
-    """Каждому, кто нажал Start у бота, — в личку «будешь сегодня?» с кнопками."""
-    q = (question or "").strip() or "будешь сегодня на парах?"
-    set_setting(0, "roll", {"day": today(), "q": q, "reported": False, "asked": []})
+async def roll_call() -> tuple[int, list[str]]:
+    """У всех один вопрос. Ни текст модели, ни чужие ответы в карточку не передаются."""
+    day = today()
+    set_setting(0, "roll", {"day": day, "reported": False, "asked": []})
     sent, asked = 0, []
     reach = {u for (u,) in db.execute("SELECT user_id FROM dm_users WHERE blocked=0")}
     for uid, name in group_people():
         if uid not in reach:
             continue
         try:
-            await bot.send_message(uid, f"📋 {q}", reply_markup=att_kb())
+            await menu.attendance_card(uid, day, own_mark(uid, day))
             sent += 1
             asked.append(uid)
         except TelegramForbiddenError:
             db.execute("UPDATE dm_users SET blocked=1 WHERE user_id=?", (uid,))
             reach.discard(uid)
         except Exception as e:
-            log.info("перекличка %s (%s): %s", name, uid, e)
+            log.info("Ошибка отправки переклички (%s)", type(e).__name__)
         await asyncio.sleep(0.05)
     db.commit()
-    set_setting(0, "roll", {"day": today(), "q": q, "reported": False, "asked": asked})
+    set_setting(0, "roll", {"day": day, "reported": False, "asked": asked})
+    await check_all_answered()
     missing = [n for u, n in group_people() if u > 0 and u not in reach]
     await ask_who()
     return sent, missing
@@ -1548,9 +1625,10 @@ def att_summary(day: str | None = None) -> str:
     rows = dict((u, (s, n)) for u, s, n in db.execute("SELECT user_id,status,note FROM attendance WHERE day=?", (day,)))
     names = dict(db.execute("SELECT user_id,name FROM people"))
     names.update(db.execute("SELECT user_id,name FROM dm_users"))
-    out = [f"<b>Перекличка {datetime.strptime(day, '%Y-%m-%d'):%d.%m}</b>"]
+    names.update({u: fio or name for u, name, _, fio in roster()})
+    out = [f"Перекличка {datetime.strptime(day, '%Y-%m-%d'):%d.%m}"]
     for k, label in ATT.items():
-        who = [html.escape(names.get(u, str(u))) + (f" ({html.escape(n)})" if n else "") for u, (s, n) in rows.items() if s == k]
+        who = [names.get(u, str(u)) + (f" ({n})" if n else "") for u, (s, n) in rows.items() if s == k]
         if who:
             out.append(f"{label} — {len(who)}: " + ", ".join(who))
     roll = setting(0, "roll") or {}
@@ -1558,7 +1636,7 @@ def att_summary(day: str | None = None) -> str:
         asked = set(roll.get("asked", []))
         silent = [n for u, n in group_people() if u in asked and u not in rows]
         if silent:
-            out.append(f"🤐 молчат — {len(silent)}: " + html.escape(", ".join(silent)))
+            out.append(f"🤐 молчат — {len(silent)}: " + ", ".join(silent))
     x = lesson()
     if x and day == today():
         out.append(f"💻 ссылка на пару: {x['url']}")
@@ -1585,20 +1663,10 @@ def absence_report(extra: str = "", day: str | None = None) -> str:
     return f"{group}\nОтсутствующие за {datetime.strptime(day, '%Y-%m-%d'):%d.%m}:\n" + ("\n".join(lines) or "все на месте")
 
 
-async def send_report(extra: str = "") -> int:
-    """Шлёт отчёт в чат старост колледжа (или старосте в личку, если чат не задан). Возвращает куда."""
-    text = absence_report(extra)
-    where = setting(0, "report_chat") or next(iter(OWNER_IDS), 0)
-    for part in chunks(text):
-        save(await bot.send_message(where, part))
-    for uid in OWNER_IDS:
-        if uid != where:
-            try:
-                await bot.send_message(uid, "отправила старостам:\n\n" + text)
-            except Exception:
-                pass
-    set_setting(0, "report_sent", today())
-    return where
+async def send_report():
+    """Плановая отправка только в личные чаты, включая миграцию со старого report_chat."""
+    if await att_broadcast(absence_report()):
+        set_setting(0, "report_sent", today())
 
 
 async def check_all_answered():
@@ -1609,16 +1677,11 @@ async def check_all_answered():
     asked = set(roll.get("asked") or []) & {u for u, _ in group_people()}
     done = {u for (u,) in db.execute("SELECT user_id FROM attendance WHERE day=?", (today(),))}
     if asked and asked <= done:
-        ok = False
-        for uid in OWNER_IDS:
-            try:
-                for part in chunks("все ответили\n\n" + att_summary()):
-                    await bot.send_message(uid, part, parse_mode="HTML")
-                ok = True
-            except Exception as e:
-                log.info("сводку старосте не отправил: %s", e)
-        if ok:
-            roll["reported"] = True
+        # Ставим флаг до отправки, чтобы повторное нажатие не дублировало сводку.
+        roll["reported"] = True
+        set_setting(0, "roll", roll)
+        if not await att_broadcast("все ответили\n\n" + att_summary()) and setting(0, "roll") == roll:
+            roll["reported"] = False
             set_setting(0, "roll", roll)
 
 
@@ -1633,10 +1696,6 @@ def att_block(uid: int | None = None) -> str:
         r = db.execute("SELECT status,note FROM attendance WHERE day=? AND user_id=?", (today(), uid)).fetchone()
         out.append(f"Этот человек сегодня отметился: {ATT[r[0]]}{' — ' + r[1] if r[1] else ''}" if r
                    else "Этот человек сегодня ещё не отмечался")
-    else:
-        rows = db.execute("SELECT count(*) FROM attendance WHERE day=?", (today(),)).fetchone()[0]
-        if rows:
-            out.append("Перекличка сегодня:\n" + re.sub(r"<[^>]+>", "", att_summary()))
     return "\n".join(out) + "\n"
 
 
@@ -1712,7 +1771,7 @@ async def roll_loop():
                 set_setting(0, "roll_auto", today())
                 sent, missing = await roll_call()
                 for uid in OWNER_IDS:
-                    await bot.send_message(uid, "авто-перекличка: " + roll_text(sent, missing))
+                    await att_private(uid, "авто-перекличка: " + roll_text(sent, missing))
         except Exception as e:
             log.warning("авто-перекличка: %s", e)
 
@@ -1846,7 +1905,7 @@ async def with_speech(m: Message) -> Message:
                 try:
                     text = await asyncio.to_thread(whisper_text, raw, suffix)
                     if text:
-                        log.info("голосовое распознано: %s", text[:80])
+                        log.info("голосовое распознано")
                         return m.model_copy(update={"text": text})
                 except Exception as e:  # нет faster-whisper/ffmpeg — пробуем через API
                     log.warning("Whisper не сработал (%s) — пробую API", type(e).__name__)
@@ -2058,6 +2117,19 @@ def remote_action(a: dict) -> bool:
 
 async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
     cid = m.chat.id
+    # Смешанный ответ модели не может опубликовать вторую копию через reply/send/document.
+    kinds = {a.get("type") for a in acts if isinstance(a.get("type"), str)}
+    if kinds & {"attendance_report", "send_report", "report_here"}:
+        if "report_here" in kinds:
+            if owner_cmd(m):
+                await att_private(m.from_user.id, "Отчёты только в личке. Управление доступом — /access.")
+        else:
+            await request_report(m, absences="send_report" in kinds)
+        return
+    if "roll_call" in kinds:
+        acts = [a for a in acts if a.get("type") == "roll_call"][:1]
+    elif cid < 0 and "attendance" in kinds:
+        acts = [a for a in acts if a.get("type") == "attendance"]
     spoke = False
     edits, other = 0, 0
     for a in acts:
@@ -2070,6 +2142,12 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
         try:
             dest = cid
             remote = remote_action(a)
+            if t in ("roll_call", "lesson_link", "roll_schedule", "always_online", "report_schedule") and (
+                    not owner_cmd(m) or m.forward_origin):
+                await say(cid, "это только админам можно, нужна прямая просьба старосты", m.message_id)
+                continue
+            if t == "attendance" and cid < 0 and cid != home_chat():
+                continue
             if remote:
                 if not owner_cmd(m):
                     continue
@@ -2202,7 +2280,7 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
             elif t == "forward" and admin:
                 await bot.forward_message(cid, cid, int(mid))
             elif t in ("pin", "unpin", "mute", "unmute", "set_mode", "set_active", "add_rule", "del_rule",
-                       "roll_call", "lesson_link", "roll_schedule", "always_online", "report_here", "send_report",
+                       "roll_call", "lesson_link", "roll_schedule", "always_online",
                        "report_schedule", "quiet", "copy", "forward", "tag_all") and not admin:
                 await say(cid, "это только админам можно", m.message_id)
             elif t == "pin":
@@ -2265,19 +2343,16 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                 db.execute("INSERT INTO rules(chat_id,text,date) VALUES(?,?,?)", (cid, a.get("text", "")[:500], int(time.time())))
                 db.commit()
             elif t == "roll_call":
-                sent, missing = await roll_call(a.get("question"))
-                await say(cid, roll_text(sent, missing), m.message_id, formal=True)
+                await cmd_roll(m)
             elif t == "lesson_link" and LINK_RE.search(str(a.get("url", ""))):
                 n = await set_lesson(LINK_RE.search(str(a["url"])).group(0), str(a.get("title", "")))
-                await say(cid, f"ссылку сохранила, разослала онлайн: {n}", m.message_id, formal=True)
-            elif t == "attendance" and a.get("status") in ATT:
-                who = int(a.get("user_id") or 0) if admin and a.get("user_id") else m.from_user.id  # староста может отметить другого
+                await att_private(m.from_user.id, f"ссылку сохранила, разослала онлайн: {n}")
+            elif t == "attendance" and a.get("status") in ATT and not m.forward_origin:
+                who = int(a.get("user_id") or 0) if owner_cmd(m) and a.get("user_id") else m.from_user.id  # староста может отметить другого
                 mark(who, a["status"], str(a.get("note", "")))
                 if a["status"] == "online" and m.chat.type == ChatType.PRIVATE:
                     await give_link(m.from_user.id)
                 await check_all_answered()
-            elif t == "attendance_report":
-                await say(cid, att_summary(), formal=True)
             elif t == "always_online" and a.get("user_id"):
                 ao = {int(u) for u in setting(0, "always_online", [])}
                 u = int(a["user_id"])
@@ -2285,24 +2360,14 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
                 set_setting(0, "always_online", sorted(ao))
                 dirty["v"] = True
                 reach = db.execute("SELECT 1 FROM dm_users WHERE user_id=? AND blocked=0", (u,)).fetchone()
-                await say(cid, ("ок, буду звать на каждый урок" if a.get("on", True) else "ок, убрала из онлайн")
-                          + ("" if reach or not a.get("on", True) else " — но пусть сначала нажмёт Start у меня в личке"),
-                          m.message_id, formal=True)
+                await att_private(m.from_user.id, ("ок, буду звать на каждый урок" if a.get("on", True) else "ок, убрала из онлайн")
+                                  + ("" if reach or not a.get("on", True) else " — но пусть сначала нажмёт Start у меня в личке"))
                 dirty["v"] = True
-            elif t == "report_here":
-                set_setting(0, "report_chat", cid)
-                await say(cid, "ок, отчёты об отсутствующих буду присылать сюда", m.message_id, formal=True)
-            elif t == "send_report":
-                where = await send_report(str(a.get("extra", "")))
-                if where != cid:
-                    await say(cid, "отчёт отправила" + ("" if setting(0, "report_chat") else
-                              " тебе в личку — чат старост не задан: добавь меня туда и скажи «вега отчёты сюда»"),
-                              m.message_id, formal=True)
             elif t == "report_schedule":
                 tm = str(a.get("time") or "")
                 ok = re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", tm)
                 set_setting(0, "report_time", tm if ok else None)
-                await say(cid, f"отчёт старостам каждый будний день в {tm}" if ok else "авто-отчёт выключила",
+                await say(cid, f"личный отчёт каждый будний день в {tm}" if ok else "авто-отчёт выключила",
                           m.message_id, formal=True)
             elif t == "roll_schedule":
                 tm = str(a.get("time") or "")
@@ -2341,7 +2406,7 @@ async def run(m: Message, acts: list[dict], admin: bool, human: bool = False):
             if remote and dest != cid:
                 await say(cid, f"отправила в «{title}»", m.message_id, formal=True)
         except Exception as e:
-            log.warning("действие %s не вышло: %s", a, e)
+            log.warning("действие %s не вышло (%s)", t, type(e).__name__)
             if t not in ("react", "ignore", "sticker", "note_person"):
                 await say(cid, f"не вышло ({t}): {str(e)[:150]}", m.message_id, formal=True)
     if edits and not spoke:
@@ -2377,7 +2442,7 @@ async def cmd_menu(m: Message):
         roll = setting(0, "roll") or {}
         answered = db.execute("SELECT 1 FROM attendance WHERE day=? AND user_id=?", (today(), m.from_user.id)).fetchone()
         if roll.get("day") == today() and not answered:
-            await m.answer(f"📋 {roll.get('q') or 'будешь сегодня на парах?'}", reply_markup=att_kb())
+            await menu.attendance_card(m.from_user.id, today())
 
 
 async def tag_all(cid: int, text: str, skip: int = 0) -> bool:
@@ -2393,10 +2458,10 @@ async def tag_all(cid: int, text: str, skip: int = 0) -> bool:
 # ---------- быстрые команды (подсказки по «/») ----------
 OWNER_COMMANDS = [("menu", "меню Веги"), ("roll", "перекличка: спросить всех в личке"), ("who", "кто сегодня будет"),
                   ("roster", "состав группы и ФИО в личку"),
-                  ("report", "отчёт старостам колледжа"), ("tagall", "отметить всех: /tagall текст"), ("who_is", "кто это: спросить ФИО по никам"),
+                  ("access", "кто видит перекличку"), ("report", "личный отчёт об отсутствующих"), ("tagall", "отметить всех: /tagall текст"), ("who_is", "кто это: спросить ФИО по никам"),
                   ("link", "ссылка на онлайн-пару"), ("quiet", "тишина: вкл/выкл"), ("sync", "сохранить память в GitHub")]
-PUBLIC_COMMANDS = [("start", "подключиться к Веге"), ("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
-GROUP_COMMANDS = [("link", "ссылка на онлайн-пару"), ("who", "кто сегодня будет")]
+PUBLIC_COMMANDS = [("start", "подключиться к Веге"), ("link", "ссылка на онлайн-пару"), ("checkin", "моя отметка за сегодня")]
+GROUP_COMMANDS = [("link", "ссылка на онлайн-пару")]
 
 
 async def set_commands():
@@ -2408,7 +2473,7 @@ async def set_commands():
     for o in OWNER_IDS:
         jobs.append(([c for c in OWNER_COMMANDS if c[0] != "tagall"], BotCommandScopeChat(chat_id=o)))  # в личке /tagall не нужен
         if home:
-            jobs.append(([c for c in OWNER_COMMANDS if c[0] not in ("menu", "sync")], BotCommandScopeChatMember(chat_id=home, user_id=o)))
+            jobs.append(([c for c in OWNER_COMMANDS if c[0] not in ("access", "who", "report", "menu", "sync")], BotCommandScopeChatMember(chat_id=home, user_id=o)))
     for lst, scope in jobs:
         try:
             await bot.set_my_commands(cmds(lst), scope=scope)
@@ -2428,12 +2493,98 @@ async def cmd_roster(m: Message):
         await show_roster(m)
 
 
+ACCESS_HELP = ("Управление сводкой переклички\n"
+               "Разреши сводку @ник  ·  Запрети сводку @ник\n"
+               "/access +123456789  ·  /access -123456789\n"
+               "/access — список  ·  /access clear — отозвать у всех, кроме владельцев")
+ACCESS_TEXT = re.compile(
+    r"^(?:вега[,! ]+\s*)?(?:(?:дай|открой|разреши|предоставь|убери|закрой|запрети|отзови)\s+"
+    r"(?:доступ(?:\s+к)?\s+)?(?:сводк[уе]|перекличк[уе]|отч[её]т[у]?)\s+(@[a-z0-9_]{1,32}|\d{1,16})"
+    r"|кто (?:видит|может смотреть) (?:сводку|перекличку|отч[её]т))[.!?]?$", re.I)
+access_lock = asyncio.Lock()
+
+
+async def edit_access(args: str) -> str:
+    home = home_chat()
+    if not home or not allowed(home):
+        return "Сначала укажи основную группу."
+    readers = setting(home, "att_readers", {})
+    if not args:
+        lines = [f"{i}  {nick}" for i, nick in readers.items()]
+        return ACCESS_HELP + ("\n\nКроме владельцев доступ есть у\n" + "\n".join(lines) if lines else "\n\nДоступ только у владельцев.")
+    if args in ("clear", "сброс"):
+        set_setting(home, "att_readers", {})
+        return "Сводка доступна только владельцам."
+    command = re.fullmatch(r"([+-]|дать|убрать|add|remove)\s*(@[a-z0-9_]{1,32}|\d{1,16})", args)
+    if not command:
+        return ACCESS_HELP
+    action, target = command.groups()
+    grant = action in ("+", "дать", "add")
+    if target.startswith("@"):
+        matches = {uid for uid, _, nick, _ in roster() if uid > 0 and nick and "@" + nick.lower() == target}
+        if not grant:
+            # При смене или повторной выдаче ника не выбираем человека наугад.
+            matches = {u for u in matches if str(u) in readers}
+            matches.update(int(i) for i, nick in readers.items() if nick == target)
+        if len(matches) != 1:
+            return "Не нашла однозначного совпадения. Укажи числовой Telegram ID."
+        uid = matches.pop()
+    else:
+        uid = int(target)
+    if uid in OWNER_IDS:
+        return "Права владельца через /access не меняются."
+    key = str(uid)
+    if not grant:
+        if key not in readers:
+            return "У этого ID уже нет доступа к сводке."
+        del readers[key]
+        set_setting(home, "att_readers", readers)
+        return f"Закрыла доступ к сводке для {uid}."
+    member = await att_member(uid)
+    if not member or home_chat() != home:
+        return "Не смогла подтвердить участника основной группы. Доступ не выдан."
+    nick = "@" + member.username.lower() if member.username else ""
+    if target.startswith("@") and nick != target:
+        return "Ник изменился. Для выдачи доступа укажи Telegram ID."
+    readers[key] = nick
+    set_setting(home, "att_readers", readers)
+    return f"Открыла сводку для {nick or member.full_name} ({uid}). В личке доступны /who и /report."
+
+
+@dp.message(Command("access"))
+async def cmd_access(m: Message):
+    if (not owner_cmd(m) or m.chat.type != ChatType.PRIVATE or m.chat.id != m.from_user.id
+            or m.from_user.is_bot or m.forward_origin or m.sender_chat or m.via_bot or m.quote or not m.text):
+        return
+    text = m.text.strip().lower()
+    if match := ACCESS_TEXT.fullmatch(text):
+        revoke = re.search(r"\b(?:убери|закрой|запрети|отзови)\b", text)
+        args = ("-" if revoke else "+") + match[1] if match[1] else ""
+    else:
+        parts = text.split(maxsplit=1)
+        args = parts[1] if len(parts) == 2 else ""
+    async with access_lock:
+        answer = await edit_access(args)
+    for part in chunks(answer):
+        await m.answer(part, protect_content=True, parse_mode=None)
+
+
+@dp.message(Command("checkin"))
+async def cmd_checkin(m: Message):
+    if (m.chat.type != ChatType.PRIVATE or not m.from_user or m.from_user.id != m.chat.id
+            or m.forward_origin or m.via_bot or not await cmd_allowed(m)):
+        return
+    register_dm(m.from_user)
+    day = today()
+    await menu.attendance_card(m.chat.id, day, own_mark(m.chat.id, day))
+
+
 @dp.message(Command("roll"))
 async def cmd_roll(m: Message):
-    if owner_cmd(m) and not busy.locked():
+    if owner_cmd(m) and not m.forward_origin and not m.via_bot and not busy.locked():
         async with busy:
             sent, missing = await roll_call()
-        await m.reply(roll_text(sent, missing))
+        await att_private(m.from_user.id, roll_text(sent, missing))
 
 
 async def cmd_allowed(m: Message) -> bool:
@@ -2458,17 +2609,12 @@ async def cmd_who_is(m: Message):
 
 @dp.message(Command("who"))
 async def cmd_who(m: Message):
-    if await cmd_allowed(m):
-        for part in chunks(att_summary()):
-            await m.reply(part, parse_mode="HTML")
+    await request_report(m)
 
 
 @dp.message(Command("report"))
 async def cmd_report(m: Message):
-    if owner_cmd(m) and not busy.locked():
-        async with busy:
-            await send_report()
-        await m.reply("отчёт отправила" + ("" if setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
+    await request_report(m, absences=True)
 
 
 @dp.message(Command("tagall"))
@@ -2503,6 +2649,12 @@ async def cmd_quiet(m: Message):
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private(m: Message):
+    if m.text and ACCESS_TEXT.fullmatch(m.text.strip()):
+        await cmd_access(m)
+        return
+    if ATT_QUERY.search(m.text or m.caption or ""):
+        await request_report(m)
+        return
     if m.document and (m.document.file_name or "").lower() == "members.json":
         if not owner_cmd(m):
             return
@@ -2570,6 +2722,9 @@ async def private(m: Message):
         return
     m = await with_speech(m)
     text = m.text or m.caption or ""
+    if (m.voice or m.video_note) and ATT_QUERY.search(text):
+        await request_report(m)
+        return
     save(m)
     if too_many(uid):
         if time.time() - rate_warned.get(uid, 0) > RATE_WINDOW:
@@ -2582,17 +2737,20 @@ async def private(m: Message):
     acts, copy = await decide(m, "direct", owner)
     if not owner:
         acts = [a for a in acts if a.get("type") in DM_ACTS]
-    log.info("[личка] %s: %s -> %s", m.from_user.full_name, describe(m)[:80], [a.get("type") for a in acts])
+    log.info("[личка] действия %s", [a.get("type") for a in acts])
     await run(m, acts, owner, copy)
 
 
 @dp.callback_query(F.data.startswith("att:"))
 async def on_att(cb: CallbackQuery):
-    _, st, *day = cb.data.split(":") + [""]
-    if st not in ATT:
+    match = re.fullmatch(r"att:(yes|online|late|no):(\d{4}-\d{2}-\d{2})", cb.data or "")
+    if (not match or not isinstance(cb.message, Message) or cb.message.chat.type != ChatType.PRIVATE
+            or cb.message.chat.id != cb.from_user.id or cb.from_user.is_bot
+            or (cb.from_user.id not in OWNER_IDS and not await is_member(cb.from_user.id))):
         await cb.answer()
         return
-    if day[0] and day[0] != today():
+    st, day = match.groups()
+    if day != today():
         await cb.answer("это старая перекличка")
         return
     mark(cb.from_user.id, st)
@@ -2601,10 +2759,9 @@ async def on_att(cb: CallbackQuery):
     except Exception:
         pass
     try:
-        q = (cb.message.text or "").split("\n\n")[0]
-        await cb.message.edit_text(f"{q}\n\nтвой ответ: {ATT[st]} (можно поменять)", reply_markup=att_kb())
-    except Exception:
-        pass
+        await menu.attendance_card(cb.from_user.id, day, st, cb.message)
+    except Exception as exc:
+        log.info("Не удалось обновить карточку переклички (%s)", type(exc).__name__)
     if st == "online":
         await give_link(cb.from_user.id)
     await check_all_answered()
@@ -2653,6 +2810,9 @@ async def group(m: Message):
         return
     if m.from_user and not m.from_user.is_bot:
         m = await with_speech(m)
+        if addressed(m) and ATT_QUERY.search(m.text or m.caption or ""):
+            await request_report(m)
+            return
     save(m)
     if m.sticker:
         asyncio.create_task(learn_stickers(m.sticker))
@@ -2676,7 +2836,7 @@ async def group(m: Message):
                                                      "self_improve", "poll_results", "stop_poll", "models", "set_model",
                                                      "roster_add", "roster_remove", "roster_show", "set_fio")
                 or remote_action(a)]
-        log.info("[старосты] %s: %s -> %s", m.from_user.full_name, describe(m)[:80], [a.get("type") for a in acts])
+        log.info("[старосты] действия %s", [a.get("type") for a in acts])
         await run(m, acts, owner_cmd(m), False)
         return
     kind = "direct" if addressed(m) else ""
@@ -2697,7 +2857,7 @@ async def group(m: Message):
                 rate_warned[uid] = time.time()
                 await say(cid, "притормози, ты меня уже задолбал вопросами. через пару минут", m.message_id, formal=True)
             return
-    elif ATT_WORDS.search(m.text or "") and cid != setting(0, "report_chat"):
+    elif ATT_WORDS.search(m.text or "") and cid == home_chat() and not m.forward_origin:
         kind = "att"
     elif quiet_now():
         return
@@ -2717,7 +2877,7 @@ async def group(m: Message):
 
     admin = await is_admin(cid, uid) if kind == "direct" else False  # без прямой просьбы никаких админ-действий
     acts, copy = await decide(m, kind, admin)
-    log.info("[%s] %s: %s -> %s", kind, m.from_user.full_name, describe(m)[:80], [a.get("type") for a in acts])
+    log.info("[%s] действия %s", kind, [a.get("type") for a in acts])
     await run(m, acts, admin, copy)
 
 
@@ -2733,7 +2893,7 @@ WEEKDAYS = ["понедельник", "вторник", "среда", "четв�
 def remember_quote(m: Message):
     """Сам сказал про себя или пообещал — записываем дословно, потом Вега припомнит."""
     t = (m.text or "").strip()
-    if not t or len(t) > 300 or not SELF_WORDS.search(t):
+    if not t or len(t) > 300 or not SELF_WORDS.search(t) or ATT_REPORT.search(t) or ATT_WORDS.search(t):
         return
     row = db.execute("SELECT facts FROM people WHERE user_id=?", (m.from_user.id,)).fetchone()
     if row:
@@ -2764,6 +2924,8 @@ relayed_albums: set[str] = set()
 async def relay(m: Message) -> bool:
     """Чат старост: файлы, фото и важные объявления от админов того чата — в нашу группу."""
     if not m.from_user or m.from_user.is_bot or m.from_user.id in OWNER_IDS:
+        return False
+    if ATT_REPORT.search(m.text or m.caption or ""):
         return False
     if not (m.document or m.photo or RELAY_WORDS.search(m.text or m.caption or "")):
         return False
@@ -2841,7 +3003,7 @@ async def reply_context(m: Message) -> str:
             text = describe(ref)
         who = ref.from_user.full_name if ref.from_user else "?"
         block += f"Ответ на #{ref.message_id} ({who}): {text[:4000]}{text_links(ref)}\n"
-    return block
+    return "" if ATT_REPORT.search(block) or (m.chat.id < 0 and ATT_WORDS.search(block)) else block
 
 
 TOOLS = ("search", "news", "fetch", "inspect")
@@ -2957,7 +3119,7 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
     copy = mode.get("mode") == "copy"
     style = ""
     if copy:
-        name, samples = style_of(mode.get("user_id", 0))
+        name, samples = style_of(mode.get("user_id", 0), cid)
         style = (f"\n\nРЕЖИМ КОПИРОВАНИЯ: в болтовне ты пишешь ровно в манере «{name}», как будто это он сам. "
                  "Его реальные сообщения:\n<<<\n" + samples + "\n>>>\n"
                  "Копируй всё: длину, отсутствие заглавных/точек/запятых, словечки (кароче, тип, и так далее), сленг, мат, "
@@ -2974,7 +3136,7 @@ async def decide(m: Message, kind: str, admin: bool) -> tuple[list[dict], bool]:
             + ("Заметки о группе:\n" + "\n".join(f"[{i}] {t}" for i, t in note_list) + "\n" if note_list else "")
             + people_block(users)
             + (chats_block(group_chats()) + roster_block() if uid in OWNER_IDS else "")
-            + att_block(None if m.chat.title else uid)
+            + (att_block(None if cid < 0 else uid) if cid > 0 or cid == home_chat() else "")
             + (unknown_block() if not m.chat.title and uid in OWNER_IDS else "")
             + f"Шаблоны мемов: {fun.template_names(35)}\n"
             + (f"Реакционные картинки (pic): {reaction_list()}\n" if reaction_list() else "")

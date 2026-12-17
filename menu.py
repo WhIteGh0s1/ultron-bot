@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNotFound
 from aiogram.methods import EditMessageText
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAnimation,
                            InputMediaPhoto,
@@ -44,7 +44,7 @@ def em(name: str) -> str:
 
 
 RICH_ICONS = {i: em(name) for name, (i, _) in E.items()}
-ICON = {"roll": "check", "who": "profile", "chat": "device", "rules": "warning", "report": "rocket", "persona": "sparkle",
+ICON = {"access": "shield", "roll": "check", "who": "profile", "chat": "device", "rules": "warning", "report": "rocket", "persona": "sparkle",
         "notes": "info", "rem": "clock", "people": "profile", "stats": "stats", "sync": "shield", "pick": "device"}
 
 
@@ -151,7 +151,7 @@ def classic(h: str) -> str:
 
 
 def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> InputRichMessage | None:
-    if not RICH["ok"] or style not in ("richbuttons", "rich"):
+    if (key != "roll" and not RICH["ok"]) or style not in ("richbuttons", "rich"):
         return None
     anim = anim_on(key)
     content = (f'<figure><video src="tg://video?id={key}"/></figure>' if anim
@@ -173,6 +173,54 @@ def forget_banner(key: str):
     for ext in ("png", "mp4"):
         if (BANNERS / f"{key}.{ext}").exists():
             C.set_setting(0, bkey(key, ext), None)
+
+
+async def attendance_card(uid: int, day: str, status: str | None = None, message: Message | None = None):
+    """Отдельная карточка в личке. Не заменяет открытое меню старосты."""
+    if uid <= 0 or message and message.chat.id != uid:
+        raise ValueError("Для переклички нужна личка участника")
+
+    def option(key, label, style=None):
+        return InlineKeyboardButton(text=("✓ " if status == key else "") + label,
+                                    callback_data=f"att:{key}:{day}", style=style)
+
+    buttons = kb([option("yes", "Буду", "success"), option("online", "Онлайн", "primary")],
+                 [option("late", "Опоздаю"), option("no", "Не буду", "danger")])
+    date = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m")
+    answer = f"Твой ответ — {C.ATT[status]}. Можно изменить." if status else "Ответ увидят староста и те, кому он дал доступ."
+    body = f"<p><b>{date}</b> · {answer}</p>"
+    caption = f"Будешь сегодня на парах ({date})?\n{answer}"
+    if message:
+        ref = dict(chat_id=uid, message_id=message.message_id)
+        if message.photo:
+            return await C.bot.edit_message_caption(**ref, caption=caption, reply_markup=buttons)
+        if message.text:  # карточка прежней версии
+            return await C.bot.edit_message_text(**ref, text=caption, reply_markup=buttons)
+    for attempt in range(2):
+        try:
+            rich = rich_card("roll", body, buttons, "richbuttons")
+            if message:
+                return await C.bot(EditMessageText(**ref, rich_message=rich, parse_mode=None))
+            sent = await C.bot.send_rich_message(chat_id=uid, rich_message=rich, protect_content=True)
+            cache_photo("roll", sent)
+            return sent
+        except (TelegramBadRequest, TelegramNotFound) as exc:
+            if "not modified" in exc.message.lower():
+                return
+            if not attempt and C.setting(0, bkey("roll")) and re.search(r"file|identifier|media|photo", exc.message, re.I):
+                forget_banner("roll")
+                continue
+            if message:
+                raise
+            break
+    # Старые версии Bot API могут не поддерживать rich. Кнопки остаются под баннером.
+    try:
+        sent = await C.bot.send_photo(uid, photo("roll"), caption=caption, reply_markup=buttons, protect_content=True)
+        cache_photo("roll", sent)
+        return sent
+    except TelegramBadRequest:
+        forget_banner("roll")
+        return await C.bot.send_message(uid, caption, reply_markup=buttons, protect_content=True)
 
 
 async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None,
@@ -293,6 +341,7 @@ def scr_home():
         body = f"<p>{em('info')} Добавь меня в группу и напиши там что-нибудь — тут появится чат.</p>"
     body = ""  # главная как у Ghostlink: только баннер и кнопки
     k = kb([b("📋 Перекличка", "m:roll"), b("👀 Кто сегодня", "m:who", "success")],
+           [b("Отчёт", "m:report"), b("Доступ к сводке", "m:access")],
            [b("⚙️ Настройки", "m:chat"), b("⚡ Правила", "m:rules")],
            [b("😈 Характер", "m:persona", "primary"), b("📌 Заметки", "m:notes")],
            [b("⏰ Напоминания", "m:rem"), b("👥 Люди", "m:people")],
@@ -551,21 +600,19 @@ async def on_cb(cb: CallbackQuery):
         await cb.answer("спрашиваю всех…")
         async with C.busy:
             sent, missing = await C.roll_call()
-        await cb.message.answer(C.roll_text(sent, missing))
+        await C.att_private(cb.from_user.id, C.roll_text(sent, missing))
         return
     elif act == "who":
         await cb.answer()
-        for part in C.chunks(C.att_summary()):
-            await cb.message.answer(part, parse_mode="HTML")
+        await C.att_private(cb.from_user.id, C.att_summary())
         return
     elif act == "report":
-        if C.busy.locked():
-            await cb.answer("уже отправляю")
-            return
-        await cb.answer("отправляю…")
-        async with C.busy:
-            await C.send_report()
-        await cb.message.answer("отчёт отправила" + ("" if C.setting(0, "report_chat") else " тебе в личку — чат старост не задан"))
+        await cb.answer()
+        await C.att_private(cb.from_user.id, C.absence_report())
+        return
+    elif act == "access":
+        await cb.answer()
+        await C.att_private(cb.from_user.id, await C.edit_access(""))
         return
     elif act == "sync":
         await cb.answer("сохраняю…")

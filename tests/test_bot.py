@@ -669,8 +669,14 @@ async def t_roll_call():
     assert "записал" in S.of("SendMessage")[-1].text
     SCRIPT.append([{"type": "roll_call"}])
     await feed(message=msg("вега спроси всех будут ли сегодня", user=OWNER, name="Староста"))
-    asks = [c for c in S.of("SendMessage") if c.chat_id == 21 and c.reply_markup]
-    assert asks and "будешь сегодня" in asks[-1].text
+    asks = [c for c in S.of("SendRichMessage") if c.chat_id == 21]
+    assert asks and asks[-1].protect_content
+    card = asks[-1].rich_message
+    assert card.media[0].id == "roll" and card.html.startswith('<figure><img src="tg://photo?id=roll"')
+    assert card.html.count("<tg-button-row>") == 2 and card.html.endswith("</tg-button-row>")
+    assert all(f'data="att:{key}:{B.today()}"' in card.html for key in B.ATT)
+    assert all(label in card.html for label in ("Буду", "Онлайн", "Опоздаю", "Не буду"))
+    assert "Вася" not in card.html and S.of("SendMessage")[-1].chat_id == OWNER
     report = S.of("SendMessage")[-1].text
     assert "спросила в личке: 1" in report and "Вася" in report and "start=go" in report, report
     # не староста перекличку не запустит
@@ -702,8 +708,10 @@ async def t_dm_chat():
     assert "ЛИЧКА" in PROMPTS[-1] and "meet.jit.si/IsP21-bd" in PROMPTS[-1]
     assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=21").fetchone() == ("late", "проспал")
     assert not S.of("PinChatMessage") or S.of("PinChatMessage")[-1].chat_id != 21
-    SCRIPT.append([{"type": "attendance_report"}])
+    before = len(PROMPTS)
     await feed(message=msg("вега кто сегодня будет", user=OWNER, name="Староста"))
+    assert len(PROMPTS) == before and S.of("SendMessage")[-1].chat_id == OWNER
+    assert S.of("SendMessage")[-1].protect_content
     rep = S.of("SendMessage")[-1].text
     assert "опоздаю" in rep and "Петя" in rep, rep
 
@@ -716,13 +724,16 @@ async def t_absence_report():
     assert B.db.execute("SELECT status,note FROM attendance WHERE user_id=22").fetchone() == ("no", "болеет")
     SCRIPT.append([{"type": "set_fio", "user_id": 22, "fio": "Коновалов Андрей"}])
     await feed(message=msg("вега вася это Коновалов Андрей", user=OWNER, name="Староста"))
-    # староста в чате старост: «отчёты сюда», потом «отправь отчёт»
-    SCRIPT.append([{"type": "report_here"}])
-    await feed(message=msg("вега отчёты сюда", user=OWNER, name="Староста", chat=-777))
-    assert B.setting(0, "report_chat") == -777 and B.allowed(-777)
+    # Даже со старой настройкой report_chat получатель — только личка.
+    B.set_setting(0, "report_chat", -777)
+    before = len(S.of("SendMessage"))
+    await B.run(upd(message=msg("вега отчёты сюда", user=OWNER)).message, [{"type":"report_here"}], True)
+    assert B.setting(0, "report_chat") == -777
     SCRIPT.append([{"type": "send_report"}])
     await feed(message=msg("вега отправь отчёт старостам", user=OWNER, name="Староста"))
-    rep = [c for c in S.of("SendMessage") if c.chat_id == -777][-1].text
+    out = S.of("SendMessage")[before:]
+    assert out and all(c.chat_id == OWNER and c.protect_content for c in out)
+    rep = out[-1].text
     assert rep.startswith("РПО-25/1\nОтсутствующие за ") and "Коновалов Андрей - болеет" in rep, rep
     assert "Петя - опоздает" not in rep and "Петя - проспал" in rep, rep  # причина из лички
     assert "Дима - неизвестно" in rep, rep   # молчал
@@ -1747,6 +1758,132 @@ async def t_menu_stale_banner():
         assert B.setting(0, M.bkey("home")) != "OLD_BOT_FILE_ID"
     finally:
         S.make_request = real
+
+
+@isolated_db
+async def t_attendance_access():
+    B.set_setting(0, "home_chat", GROUP)
+    B.set_setting(0, "report_chat", -777)
+    with B.db:
+        B.save_member(GROUP, 8301, "Юра", "Reader", "member", "message")
+        B.save_member(GROUP, 8302, "Оля", "Other", "administrator", "admins")
+    B.mark(8302, "late", "ПРИЧИНА_8302")
+    n, p = len(S.of("SendMessage")), len(PROMPTS)
+    await feed(message=msg("/access +8302", user=8301, chat=8301))
+    await feed(message=msg("/access +8302", user=OWNER))
+    await feed(message=msg("открой доступ к сводке @Reader", user=8302, chat=8302))
+    assert not B.att_readers()
+    user = User(id=8301, is_bot=False, first_name="Юра", username="reader")
+    entry = ChatMemberMember(user=user, status="member")
+    with patch.object(B.bot, "get_chat_member", AsyncMock(return_value=entry)):
+        await feed(message=msg("Вега, дай доступ к сводке @Reader", user=OWNER, chat=OWNER))
+    assert B.att_readers() == {8301} and 8301 not in B.OWNER_IDS
+    await feed(message=msg("/access", user=OWNER, chat=OWNER))
+    assert "@reader" in S.of("SendMessage")[-1].text and "8301" in S.of("SendMessage")[-1].text
+    await feed(message=msg("/who", user=8301))
+    assert S.of("SendMessage")[-1].chat_id == 8301 and "ПРИЧИНА_8302" in S.of("SendMessage")[-1].text
+    await feed(message=msg("/report", user=8301, chat=8301))
+    assert "Отсутствующие за" in S.of("SendMessage")[-1].text
+    await B.send_report()
+    assert {c.chat_id for c in S.of("SendMessage")[-2:]} == {OWNER, 8301}
+    B.set_setting(0, "roll", dict(asked=[8302], day=B.today()))
+    await B.check_all_answered()
+    assert {c.chat_id for c in S.of("SendMessage")[-2:]} == {OWNER, 8301}
+    assert all(c.chat_id in (OWNER, 8301) and c.protect_content for c in S.of("SendMessage")[n:])
+    with patch.object(B.bot, "get_chat_member", AsyncMock(side_effect=RuntimeError)):
+        assert not await B.att_private(8301, "закрыто")
+    await feed(message=msg("Запрети сводку @Reader", user=OWNER, chat=OWNER))
+    assert not B.att_readers()
+    await feed(message=msg("/access +8301", user=OWNER, chat=OWNER))
+    await feed(message=msg("/access +8302", user=OWNER, chat=OWNER))
+    assert B.att_readers() == {8301, 8302}
+    await feed(message=msg("/access -8301", user=OWNER, chat=OWNER))
+    assert B.att_readers() == {8302}
+    await feed(message=msg("/access clear", user=OWNER, chat=OWNER))
+    assert not B.att_readers() and len(PROMPTS) == p
+    # Ник из кэша не совпал с текущим ником по данным Telegram.
+    await feed(message=msg("/access +@reader", user=OWNER, chat=OWNER))
+    assert not B.att_readers()
+    assert not B.db.execute("SELECT 1 FROM messages WHERE text LIKE '%ПРИЧИНА_8302%'").fetchone()
+
+
+@isolated_db
+async def t_attendance_denied():
+    B.set_setting(0, "home_chat", GROUP)
+    B.mark(8302, "no", "СЕКРЕТ_8302")
+    n, p = len(S.of("SendMessage")), len(PROMPTS)
+    for text in ("/who", "/report", "Вега, кто сегодня не будет?", "Вега, покажи результаты переклички"):
+        await feed(message=msg(text, user=21, chat=21))
+        await feed(message=msg(text, user=21))
+    await B.run(upd(message=msg("вега", user=21)).message,
+                [{"type":"reply", "text":"СЕКРЕТ_8302"}, {"type":"attendance_report"}], True)
+    sent = S.of("SendMessage")[n:]
+    assert len(PROMPTS) == p and len(sent) == 4
+    assert all(c.chat_id == 21 and "СЕКРЕТ" not in c.text and "/checkin" in c.text for c in sent)
+    assert all(k not in {"who", "report", "access"} for k, _ in B.PUBLIC_COMMANDS + B.GROUP_COMMANDS)
+    assert "СЕКРЕТ_8302" not in B.att_block() + B.att_block(21)
+    old = msg("Перекличка 17.12\n❌ не буду — 1: СЕКРЕТ_8302", user=BOT_USER.id)
+    B.save(upd(message=old).message)
+    await feed(message=msg("вега о чём речь?", user=21, reply_to=old))
+    assert len(PROMPTS) > p and "СЕКРЕТ_8302" not in PROMPTS[-1]
+
+
+@isolated_db
+async def t_attendance_owner_menu():
+    B.set_setting(0, "home_chat", GROUP)
+    B.mark(8325, "no", "причина из лички")
+    mid = await open_menu()
+    assert "m:access" in S.of("SendRichMessage")[-1].rich_message.html
+    for action, expected in (("access", "/access"), ("who", "причина из лички"), ("report", "Отсутствующие за")):
+        n = len(S.of("SendMessage"))
+        await feed(callback_query=cb("m:" + action, user=8325, mid=mid))
+        assert len(S.of("SendMessage")) == n
+        await feed(callback_query=cb("m:" + action, mid=mid))
+        out = S.of("SendMessage")[-1]
+        assert out.chat_id == OWNER and out.protect_content and expected in out.text
+    # Основной чат не перенимает личную переписку через образцы для режима копирования.
+    B.save(upd(message=msg("подробности из ЛС", user=8325, chat=8325)).message)
+    assert "подробности из ЛС" not in B.style_of(8325, GROUP)[1]
+    with patch.dict(B.dirty, v=False):
+        await feed(message=msg("/access +8325", user=OWNER, chat=OWNER))
+        assert B.dirty["v"] and B.att_readers() == {8325}
+        with patch.object(B, "HOME_CHAT_ID", -555000):
+            assert not B.att_readers()
+
+
+@isolated_db
+async def t_attendance_cards():
+    B.set_setting(0, "home_chat", GROUP)
+    B.set_setting(0, "roll", {"day": B.today(), "asked": [], "q": "СЕКРЕТ_8302"})
+    B.mark(8302, "no", "СЕКРЕТ_8302")
+    old = M.ACTIVE.copy()
+    await feed(message=msg("/start", user=8320, name="Новый", chat=8320))
+    assert S.of("SendRichMessage")[-1].chat_id == 8320
+    assert "СЕКРЕТ" not in S.of("SendRichMessage")[-1].rich_message.html
+    for key in ("late", "yes"):
+        await feed(callback_query=cb(f"att:{key}:{B.today()}", user=8320))
+        assert B.own_mark(8320, B.today()) == key
+        rich = S.of("EditMessageText")[-1].rich_message.html
+        assert B.ATT[key] in rich and "✓ " in rich and "СЕКРЕТ" not in rich and rich.count("<tg-button ") == 4
+    for bad in ("att:no:1999-01-01", "att:no", "att:no:" + B.today() + ":1"):
+        await feed(callback_query=cb(bad, user=8320))
+    spoof = cb("att:no:" + B.today(), user=8320)
+    spoof["message"]["chat"] = {"id": 8302, "type":"private"}
+    await feed(callback_query=spoof)
+    assert B.own_mark(8320, B.today()) == "yes"
+    with patch.dict(S.bad_requests, SendRichMessage="unsupported rich"):
+        await feed(message=msg("/checkin", user=8320, chat=8320))
+        photo = S.of("SendPhoto")[-1]
+        assert photo.protect_content and "буду" in photo.caption and len(photo.reply_markup.inline_keyboard) == 2
+        click = cb("att:no:" + B.today(), user=8320)
+        click["message"]["photo"] = [{"file_id":"banner", "file_unique_id":"b", "width":10, "height":10}]
+        await feed(callback_query=click)
+        assert "не буду" in S.of("EditMessageCaption")[-1].caption
+    with patch.dict(S.bad_requests, SendRichMessage="unsupported rich", SendPhoto="too large"):
+        await feed(message=msg("/checkin", user=8320, chat=8320))
+        fallback = S.of("SendMessage")[-1]
+        assert fallback.protect_content and fallback.reply_markup and "СЕКРЕТ" not in fallback.text
+    assert M.ACTIVE == old
 
 
 async def main():
