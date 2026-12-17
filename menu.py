@@ -101,7 +101,8 @@ def bkey(key: str, ext: str = "png") -> str:
     if (key, ext) not in _HASH:
         import hashlib
         _HASH[(key, ext)] = hashlib.md5((BANNERS / f"{key}.{ext}").read_bytes()).hexdigest()[:10]
-    return f"banner:{key}:{ext}:{_HASH[(key, ext)]}" if ext != "png" else f"banner:{key}:{_HASH[(key, ext)]}"
+    bot_id = C.ME.get("id") or 0  # file_id привязан к боту: у нового бота старые номера не работают
+    return f"banner:{bot_id}:{key}:{ext}:{_HASH[(key, ext)]}"
 
 
 def photo(key: str):
@@ -167,7 +168,27 @@ def rich_card(key: str, body: str, k: InlineKeyboardMarkup, style: str) -> Input
                                                          else InputMediaPhoto(media=photo(key)))])
 
 
-async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
+def forget_banner(key: str):
+    """Telegram не принял сохранённый file_id — забываем, следующая отправка загрузит файл заново."""
+    for ext in ("png", "mp4"):
+        if (BANNERS / f"{key}.{ext}").exists():
+            C.set_setting(0, bkey(key, ext), None)
+
+
+async def show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None,
+               _retry: bool = True):
+    try:
+        await _show(chat_id, key, body, k, message_id)
+    except TelegramBadRequest as e:
+        if _retry and re.search(r"file|identifier|media|photo", str(e), re.I):
+            log.warning("баннер %s не принят (%s) — гружу файл заново", key, e)
+            forget_banner(key)
+            await show(chat_id, key, body, k, message_id, _retry=False)
+        else:
+            raise
+
+
+async def _show(chat_id: int, key: str, body: str, k: InlineKeyboardMarkup, message_id: int | None = None):
     style = os.getenv("MENU_STYLE", "richbuttons")  # .env загружается после импорта menu
     rich = rich_card(key, body, k, style)
     if rich is not None:

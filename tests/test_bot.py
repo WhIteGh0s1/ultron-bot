@@ -1586,6 +1586,26 @@ async def t_group_chat_membership():
     assert chat.id not in B.group_chats()
 
 
+async def t_menu_stale_banner():
+    from aiogram.exceptions import TelegramBadRequest as TBR
+    M.RICH["ok"], M.ACTIVE = True, {}
+    B.set_setting(0, M.bkey("home"), "OLD_BOT_FILE_ID")
+    real, seen = S.make_request, {"n": 0}
+    async def reject_old(bot, method, timeout=None):
+        if type(method).__name__ == "SendRichMessage" and "OLD_BOT_FILE_ID" in str(method.rich_message.media):
+            seen["n"] += 1
+            raise TBR(method=method, message="Bad Request: wrong file identifier/HTTP URL specified")
+        return await real(bot, method, timeout)
+    S.make_request = reject_old
+    try:
+        n = len(S.of("SendRichMessage"))
+        await feed(message=msg("/menu", user=OWNER, chat=OWNER, name="Староста"))
+        assert seen["n"] == 1 and len(S.of("SendRichMessage")) == n + 1, "со второй попытки меню ушло с файлом"
+        assert B.setting(0, M.bkey("home")) != "OLD_BOT_FILE_ID"
+    finally:
+        S.make_request = real
+
+
 async def main():
     tests = [v for k, v in globals().items() if k.startswith("t_")]
     failed = 0
