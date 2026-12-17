@@ -21,6 +21,7 @@ lock = asyncio.Lock()
 jobs: set[asyncio.Task] = set()
 DAILY_LIMIT = 5
 TEST_TIMEOUT = 120
+CODE_FALLBACKS = ("claude-fable-5-2", "claude-opus-5-5")
 CODE_PATH = re.compile(r"(?:tests/)?[\w-]+(?:\.[\w-]+)*\.py")
 BRANCH = re.compile(r"vega/self-[0-9]{8}-[0-9]{6}-[0-9]{6}")
 
@@ -123,13 +124,13 @@ def fragments(files: dict[str, str], requests) -> str:
     return result
 
 
-def apply_edits(work: Path, files: dict[str, str], edits) -> set[str]:
+def prepare_edits(files: dict[str, str], edits) -> dict[str, str]:
     if not isinstance(edits, list) or not 1 <= len(edits) <= 30:
-        raise DevError("модель не дала список точечных правок")
+        raise DevError("не получила список из 1–30 замен")
     changed = {}
     for edit in edits:
         if not isinstance(edit, dict) or not all(isinstance(edit.get(k), str) for k in ("path", "old", "new")):
-            raise DevError("неверный формат правки")
+            raise DevError("в замене не хватает пути к файлу, исходного текста или нового кода")
         path, old, new = edit["path"], edit["old"], edit["new"]
         if not CODE_PATH.fullmatch(path) or path not in files:
             raise DevError("модель попыталась изменить запрещённый файл")
@@ -140,7 +141,12 @@ def apply_edits(work: Path, files: dict[str, str], edits) -> set[str]:
         if old.strip() == code.strip() or old == new:
             raise DevError(f"нужна точечная замена в {path}")
         changed[path] = code.replace(old, new, 1)
+    return changed
+
+
+def apply_edits(work: Path, files: dict[str, str], edits) -> set[str]:
     # Сначала проверяем весь пакет, затем пишем только проверенные файлы.
+    changed = prepare_edits(files, edits)
     for path, code in changed.items():
         (work / path).write_text(code, encoding="utf-8")
     files.update(changed)
@@ -158,20 +164,73 @@ SYSTEM = """Ты готовишь небольшое изменение Telegram
 Не включай личные данные в код и summary. При исправлении учитывай уже применённые замены."""
 
 
-async def ask(messages: list[dict], prompt: str) -> dict:
-    messages.append({"role": "user", "content": prompt})
-    async with asyncio.timeout(150):
-        response = await C.llm.chat.completions.create(
-            model=C.SMART_MODEL, messages=messages, temperature=0.1, max_tokens=8000)
-    raw = (response.choices[0].message.content or "").strip()
+def read_object(raw: str) -> dict:
+    # Декодер сам найдёт конец объекта, даже если внутри кода есть скобки и кавычки.
+    raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+    start = raw.find("{")
+    if start < 0:
+        raise DevError("вместо нужных данных пришёл пустой ответ или обычный текст")
     try:
-        data = json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```"))
-        if not isinstance(data, dict):
-            raise ValueError
+        data, _ = json.JSONDecoder().raw_decode(raw, start)
     except ValueError:
-        raise DevError("модель вернула некорректный JSON") from None
-    messages.append({"role": "assistant", "content": raw})
+        raise DevError("ответ оборвался или его не удалось разобрать") from None
     return data
+
+
+async def code_request(model: str, messages: list[dict], structured: bool) -> tuple[str, bool]:
+    # У общего клиента таймаут всего 60 с. Для кода увеличиваем и его, и лимит на весь вызов.
+    while True:
+        kwargs = {"response_format": {"type": "json_object"}} if structured else {}
+        try:
+            async with asyncio.timeout(600):
+                response = await C.llm.chat.completions.create(
+                    model=model, messages=messages, temperature=0.1, max_tokens=32000, timeout=600, **kwargs)
+            return response.choices[0].message.content or "", structured
+        except Exception as exc:
+            detail = str(exc).lower()
+            if not structured or getattr(exc, "status_code", None) not in (None, 400, 422) or not any(
+                    k in detail for k in ("response_format", "response format", "json_object")):
+                raise
+            structured = False
+
+
+async def ask(messages: list[dict], prompt: str, *, uid: int | None = None, step="пишу код", check=None) -> dict:
+    request = {"role": "user", "content": prompt}
+    reason = ""
+    for model in dict.fromkeys((C.model_for("code"), *CODE_FALLBACKS)):
+        if uid is not None:
+            prefix = f"{reason}. Пробую другую модель. " if reason else ""
+            await C.bot.send_message(uid, f"{prefix}{step} с {model}…")
+        structured = True
+        for attempt in range(2):
+            # Не передаём обрывки ответа следующей модели.
+            retry = f"\nИсправь ошибку: {reason}. Верни только JSON по схеме, без пояснений." if attempt else ""
+            turns = [*messages, {"role": "user", "content": prompt + retry}]
+            try:
+                raw, structured = await code_request(model, turns, structured)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                log.warning("самоулучшение %s: %s (%s)", model, type(exc).__name__, status)
+                if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+                    reason = "время ожидания ответа истекло"
+                elif status == 429:
+                    reason = "исчерпан лимит запросов"
+                else:
+                    reason = "модель сейчас недоступна" + (f" (код {status})" if status else "")
+                break
+            try:
+                data = read_object(raw)
+                if check:
+                    check(data)
+            except DevError as exc:
+                reason = str(exc)
+                if not attempt and uid is not None:
+                    await C.bot.send_message(uid, f"{model} — {reason}. Запрашиваю исправленный ответ…")
+                continue
+            messages.extend([request, {"role": "assistant", "content": json.dumps(data, ensure_ascii=False)}])
+            return data
+    raise DevError(f"Не смогла закончить шаг «{step}». Последняя попытка с {model} — {reason}. "
+                   "Изменения не отправляла.")
 
 
 def build_image():
@@ -207,12 +266,14 @@ def run_tests(work: Path) -> tuple[bool, str]:
 async def develop(uid: int, task: str, work: Path) -> tuple[str, set[str]]:
     files = sources(work)
     messages = [{"role": "system", "content": SYSTEM}]
-    selection = await ask(messages, f"Задача старосты\n{task}\n\nОглавление\n{outline(files)}")
+    selection = await ask(messages, f"Задача старосты\n{task}\n\nОглавление\n{outline(files)}",
+                          uid=uid, step="выбираю участки кода", check=lambda d: fragments(files, d.get("read")))
     prompt = fragments(files, selection.get("read")) + "\nВерни правки и summary."
     changed = set()
     summaries = []
     for attempt in range(3):
-        result = await ask(messages, prompt)
+        step = f"тесты упали, исправляю ошибки ({attempt}/2)" if attempt else "пишу код"
+        result = await ask(messages, prompt, uid=uid, step=step, check=lambda d: prepare_edits(files, d.get("edits")))
         changed.update(apply_edits(work, files, result.get("edits")))
         summary = result.get("summary")
         if isinstance(summary, str) and summary.strip():
@@ -224,7 +285,6 @@ async def develop(uid: int, task: str, work: Path) -> tuple[str, set[str]]:
         if ok:
             return "\n".join(summaries) or "Изменены " + ", ".join(sorted(changed)), changed
         if attempt < 2:
-            await C.bot.send_message(uid, f"тесты упали, исправляю ({attempt + 1}/2)…")
             prompt = f"Правки применены, тесты упали. Вот конец лога\n{tail}\nИсправь ошибку. Верни новые edits и summary."
     raise DevError("тесты не прошли даже после двух исправлений, ветку не отправила")
 
@@ -254,7 +314,7 @@ async def propose(m: Message, task: str):
         raise DevError("уточни, что нужно изменить в моём коде")
     take_attempt()
     try:
-        await C.bot.send_message(uid, "пишу код…")
+        await C.bot.send_message(uid, "готовлю отдельную копию проекта для проверки…")
     except Exception:
         if m.chat.id != uid:
             await m.answer("сначала открой мою личку и нажми /start, туда придут кнопки подтверждения")

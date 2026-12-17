@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,19 +12,21 @@ import time
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="altron-test-"))
-os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS="", ACTIVE_CHANCE="0", COOLDOWN="0",
+os.environ.update(BOT_TOKEN="123456:TEST", OWNER_IDS="1000001", ALLOWED_CHATS="", ACTIVE_CHANCE="0", COOLDOWN="0", CODE_MODEL="",
                   DATA_DIR=str(TMP), DB_PATH=str(TMP / "test.db"), MEMORY_REPO="", AUTO_UPDATE="0", LLM_API_KEY="test", RATE_N="100000", MENU_STYLE="richbuttons", STT_ENGINE="api")
 sys.path.insert(0, str(ROOT))
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest  # noqa: E402
 from aiogram.types import Chat, ChatMemberMember, InlineKeyboardButton, Message, MessageId, PhotoSize, Update, User  # noqa: E402
+from aiogram.types import Poll  # noqa: E402
 from lxml import html  # noqa: E402
 
 import bot as B  # noqa: E402
@@ -34,6 +37,13 @@ import vega_web as W  # noqa: E402
 os.environ["MENU_STYLE"] = "richbuttons"  # тесты rich-меню; режим по умолчанию (photo) — в t_menu_photo_default
 OWNER, GROUP = 1000001, -100500
 BOT_USER = User(id=9235003238, is_bot=True, first_name="Альтрон", username="Ultron_bad_robot", can_read_all_group_messages=True)
+
+
+def poll_data(pid, votes=(0, 0), total=0, anonymous=False, closed=False, question="Когда?", texts=("сб", "вс")):
+    return dict(id=pid, question=question, options=[
+        dict(text=t, voter_count=n, persistent_id=str(i)) for i, (t, n) in enumerate(zip(texts, votes))],
+        total_voter_count=total, is_closed=closed, is_anonymous=anonymous, type="regular",
+        allows_multiple_answers=True, allows_revoting=True, members_only=False)
 
 
 class FakeSession(BaseSession):
@@ -60,11 +70,17 @@ class FakeSession(BaseSession):
         if name == "CopyMessage":
             self.mid += 1
             return MessageId(message_id=self.mid)
+        if name == "StopPoll":
+            return Poll(**poll_data(str(method.message_id), (2, 1), 3, closed=True))
         if name.startswith("Send") and name != "SendChatAction" or name == "ForwardMessage":
             self.mid += 1
             extra = {}
             if name == "SendPhoto":
                 extra["photo"] = [PhotoSize(file_id="BANNER_FID", file_unique_id="b", width=1280, height=720)]
+            if name == "SendPoll":
+                texts = [getattr(o, "text", o) for o in method.options]
+                extra["poll"] = poll_data(str(self.mid), [0] * len(texts), anonymous=method.is_anonymous,
+                                          question=method.question, texts=texts)
             return Message(message_id=self.mid, date=datetime.now(), from_user=BOT_USER,
                            chat=Chat(id=method.chat_id, type="private" if method.chat_id > 0 else "supergroup", title="ИСП-21"),
                            text=getattr(method, "text", None), caption=getattr(method, "caption", None), **extra)
@@ -89,6 +105,7 @@ async def fake_think(prompt, model=None):
     MODELS.append(model)
     return SCRIPT.pop(0) if SCRIPT else [{"type": "ignore"}]
 
+real_think = B.think
 B.think = fake_think
 B.set_setting(0, "quiet", {"off": True})  # тесты не зависят от времени суток
 
@@ -149,6 +166,20 @@ async def feed(**payload):
     await B.dp.feed_update(B.bot, upd(**payload))
 
 
+def isolated_db(test):
+    # Дополнительные чаты и глобальные настройки не должны влиять на остальные сценарии.
+    @wraps(test)
+    async def run():
+        db = sqlite3.connect(":memory:")
+        try:
+            B.db.backup(db)
+            with patch.object(B, "db", db):
+                await test()
+        finally:
+            db.close()
+    return run
+
+
 def cb(data, user=OWNER, mid=None):
     return {"id": str(UID["v"]), "from": {"id": user, "is_bot": False, "first_name": "Староста"}, "chat_instance": "x",
             "data": data, "message": {"message_id": mid or S.mid, "date": int(time.time()), "chat": {"id": user, "type": "private"}}}
@@ -182,6 +213,86 @@ async def t_poll():
     await feed(message=msg("вега сделай опрос"))
     p = S.of("SendPoll")[-1]
     assert p.question == "Когда шашлыки?" and [o.text if hasattr(o, "text") else o for o in p.options] == ["сб", "вс"]
+    assert "[опрос: Когда шашлыки? — сб: 0, вс: 0 (всего 0)]" in B.history(GROUP, BOT_USER.id)[0]
+
+
+@isolated_db
+async def t_poll_updates():
+    assert {"poll", "poll_answer"} <= set(B.dp.resolve_used_update_types())
+    assert {"polls", "poll_votes"} <= set(B.STATE_TABLES)
+    cid = -100701
+    original = dict(msg(chat=cid), poll=poll_data("live"))
+    await feed(message=original)
+    voter = dict(id=760, is_bot=False, first_name="Лена")
+
+    async def vote(ids):
+        await feed(poll_answer=dict(poll_id="live", user=voter, option_ids=ids,
+                                    option_persistent_ids=list(map(str, ids))))
+
+    await vote([0, 1])
+    await feed(poll=poll_data("live", (1, 1), 1))
+    hist = B.history(cid, BOT_USER.id)[0]
+    assert "[опрос: Когда? — сб: 1, вс: 1 (всего 1)]" in hist and hist.count("Лена") == 2
+    await feed(poll=poll_data("live", (0, 1), 1))
+    await vote([1])
+    await vote([1])
+    await feed(message=msg("вега кто ответил?", chat=cid, reply_to=original))
+    assert "вс — Лена" in PROMPTS[-1] and "сб — Лена" not in PROMPTS[-1]
+    assert "вс: 1 (всего 1)" in PROMPTS[-1].split("Ответ на #")[-1]
+    await vote([])
+    await feed(poll=poll_data("live", closed=True))
+    assert not B.db.execute("SELECT 1 FROM poll_votes WHERE poll_id='live'").fetchone()
+    hist = B.history(cid, BOT_USER.id)[0]
+    assert "Лена" not in hist and "(всего 0)] [закрыт]" in hist and hist.count("[опрос:") == 1
+
+
+@isolated_db
+async def t_poll_recovery():
+    cid = -100705
+    old = msg(chat=cid)
+    B.save(upd(message=old).message, "[опрос: Когда? | сб / вс]")
+    old["poll"] = poll_data("legacy", (2, 0), 2)
+    SCRIPT.append([dict(type="poll_results")])
+    await feed(message=msg("вега покажи голоса", chat=cid, reply_to=old))
+    assert "сб: 2, вс: 0" in S.of("SendMessage")[-1].text
+    await feed(poll=poll_data("legacy", (3, 0), 3, closed=True))
+    await feed(poll=poll_data("legacy", (1, 0), 1))
+    await feed(message=old)
+    row = B.db.execute("SELECT text FROM messages WHERE chat_id=? AND msg_id=?", (cid, old["message_id"])).fetchone()
+    assert "сб: 3, вс: 0 (всего 3)] [закрыт]" in row[0]
+
+
+@isolated_db
+async def t_poll_anonymous_snapshot():
+    cid = -100702
+    await feed(message=dict(msg(chat=cid), poll=poll_data("anon", (2, 3), 5, anonymous=True)))
+    await feed(poll_answer=dict(poll_id="anon", user=dict(id=761, is_bot=False, first_name="Никита"),
+                                option_ids=[1], option_persistent_ids=["1"]))
+    assert not B.db.execute("SELECT 1 FROM poll_votes WHERE poll_id='anon'").fetchone()
+    SCRIPT.append([{"type": "poll_results"}])
+    await feed(message=msg("вега итоги", chat=cid))
+    summary = S.of("SendMessage")[-1].text
+    assert "вс: 3 (всего 5)" in summary and "момент отправки" in summary and "Никита" not in summary
+    SCRIPT.append([{"type": "poll_results"}])
+    await feed(message=msg("вега итоги", chat=-100703))
+    assert "не нашла" in S.of("SendMessage")[-1].text
+
+
+@isolated_db
+async def t_poll_stop_owner_only():
+    cid = -100704
+    SCRIPT.append([dict(type="poll", question="Когда?", options=["сб", "вс"])])
+    await feed(message=msg("вега опрос", chat=cid))
+    mid = S.mid
+    other = dict(msg(chat=cid), poll=poll_data("other"))
+    await feed(message=other)
+    with patch.object(B, "is_admin", AsyncMock(return_value=True)):
+        for uid, target in ((11, mid), (OWNER, other["message_id"]), (OWNER, mid)):
+            SCRIPT.append([dict(type="stop_poll", message_id=target)])
+            await feed(message=msg("вега закрой", chat=cid, user=uid))
+    assert [(p.chat_id, p.message_id) for p in S.of("StopPoll")] == [(cid, mid)]
+    assert "(всего 3)] [закрыт]" in S.of("SendMessage")[-1].text
+    assert B.db.execute("SELECT closed,total FROM polls WHERE poll_id=?", (str(mid),)).fetchone() == (1, 3)
 
 
 async def t_admin_only():
@@ -1073,6 +1184,96 @@ async def finish_sd():
         await asyncio.gather(*SD.jobs)
 
 
+def completion(content):
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+@isolated_db
+async def t_models_from_chat():
+    names = ["gpt-6.3-astra", "claude-fable-5-2", "gpt-6.2-sol"]
+    catalog = AsyncMock(return_value=SimpleNamespace(data=[SimpleNamespace(id=n) for n in names]))
+    action = dict(type="set_model", role="chat", model="GPT 6.3")
+    with patch.object(B.llm, "models", SimpleNamespace(list=catalog), create=True), \
+            patch.object(B, "models_cache", (0, [])), patch.object(B, "is_admin", AsyncMock(return_value=True)):
+        SCRIPT.append([action])
+        await feed(message=msg("вега смени модель", user=11))
+        assert not catalog.called and not B.setting(0, "model:chat")
+        await feed(message=msg("используй новый GPT 6.3", user=OWNER, chat=OWNER))
+        assert B.model_for("chat") == names[0] and B.model_for("smart") == B.SMART_MODEL
+        with patch.object(B.llm.chat.completions, "create", AsyncMock(return_value=completion('{"actions":[]}'))) as call:
+            await real_think("привет")
+            assert call.await_args.kwargs["model"] == names[0]
+        await feed(message=msg("Вега, какие модели есть?", user=11))
+        text = S.of("SendMessage")[-1].text
+        assert all(name in text for name in names) and "чат — gpt-6.3-astra" in text
+        assert catalog.await_count == 1
+        expires, _ = B.models_cache
+        assert 590 < expires - time.monotonic() <= 600
+        B.models_cache = (0, names)
+        SCRIPT.append([dict(action, role="all", model="claude-fabl-5-2")])
+        await feed(message=msg("вега смени везде", user=OWNER))
+        assert all(B.setting(0, "model:" + role) == names[1] for role in B.MODEL_ROLES)
+        assert catalog.await_count == 2
+        SCRIPT.append([dict(action, role="code", model="gpt-9.9-astra")])
+        await feed(message=msg("вега смени для кода", user=OWNER))
+        assert B.model_for("code") == names[1] and "Уточни" in S.of("SendMessage")[-1].text
+
+
+@isolated_db
+async def t_models_catalog_failure():
+    catalog = AsyncMock(side_effect=RuntimeError("не показывать"))
+    with patch.object(B.llm, "models", SimpleNamespace(list=catalog), create=True), patch.object(B, "models_cache", (0, [])):
+        await feed(message=msg("какая сейчас модель?", user=OWNER, chat=OWNER))
+        text = S.of("SendMessage")[-1].text
+        assert B.LLM_MODEL in text and "Tooken" in text and "не показывать" not in text
+        await B.model_action(dict(type="set_model", role="all", model="gpt 6.3"))
+        assert not B.setting(0, "model:chat")
+
+
+async def t_selfdev_code_retry():
+    assert B.model_for("code") == "gpt-6.3-astra"
+    messages = []
+    data = {"edits": [dict(path="bot.py", old="x", new='print("}")')]}
+    responses = [completion('{"edits": [{"path":"bot.py"}'), completion("готово\n```json\n" + json.dumps(data) + "\n```\nконец")]
+    with patch.object(B.llm.chat.completions, "create", AsyncMock(side_effect=responses)) as call:
+        assert await SD.ask(messages, "правки") == data
+        first, retry = [c.kwargs for c in call.await_args_list]
+        assert first["model"] == retry["model"] == "gpt-6.3-astra"
+        assert first["max_tokens"] == 32000 and first["timeout"] == 600
+        assert first["response_format"] == {"type": "json_object"}
+        assert "верни только json" in retry["messages"][-1]["content"].lower()
+        assert len(messages) == 2 and json.loads(messages[-1]["content"]) == data
+
+
+async def t_selfdev_code_fallbacks():
+    responses = [completion("не то"), completion("{"), RuntimeError("503"), completion('{"ok":true}')]
+    with patch.object(B.llm.chat.completions, "create", AsyncMock(side_effect=responses)) as call:
+        assert await SD.ask([], "код", uid=OWNER) == {"ok": True}
+        assert [c.kwargs["model"] for c in call.await_args_list] == [
+            "gpt-6.3-astra", "gpt-6.3-astra", "claude-fable-5-2", "claude-opus-5-5"]
+        assert "claude-opus-5-5" in S.of("SendMessage")[-1].text
+
+
+async def t_selfdev_code_format():
+    responses = [RuntimeError("response_format unsupported"), completion('{"edits":[]}'),
+                 completion('{"edits":[{"path":"bot.py","old":"a","new":"b"}]}')]
+    with patch.object(B.llm.chat.completions, "create", AsyncMock(side_effect=responses)) as call, \
+            patch.object(B, "model_for", return_value="custom-code"):
+        data = await SD.ask([], "код", check=lambda d: SD.prepare_edits({"bot.py": "a\nc"}, d.get("edits")))
+        assert data["edits"][0]["new"] == "b"
+        assert ["response_format" in c.kwargs for c in call.await_args_list] == [True, False, False]
+        assert all(c.kwargs["model"] == "custom-code" for c in call.await_args_list)
+
+
+async def t_selfdev_code_failure():
+    with patch.object(B.llm.chat.completions, "create", AsyncMock(return_value=completion("сломано"))) as call:
+        try:
+            await SD.ask([], "код")
+            assert False
+        except SD.DevError as exc:
+            assert call.await_count == 6 and "JSON" not in str(exc) and "не отправляла" in str(exc)
+
+
 async def t_selfdev_owner_only():
     with patch.object(SD, "propose", AsyncMock()) as propose, patch.object(B, "is_admin", AsyncMock(return_value=True)):
         for uid, chat in ((11, GROUP), (OWNER, GROUP), (OWNER, OWNER)):
@@ -1120,7 +1321,7 @@ def sd_scenario(codes):
                           "summary": f"Приветствие {i + 1}"})
 
     async def create(**kw):
-        assert kw["model"] == B.SMART_MODEL
+        assert kw["model"] == B.model_for("code")
         prompts.append(kw["messages"][-1]["content"])
         message = SimpleNamespace(content=json.dumps(responses.pop(0), ensure_ascii=False))
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
